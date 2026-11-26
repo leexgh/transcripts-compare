@@ -4,7 +4,8 @@ import { useGeneData, useFilteredGenes } from './hooks/useGeneData'
 import FilterBar from './components/FilterBar'
 import TranscriptTable from './components/TranscriptTable'
 import DiffViewer from './components/DiffViewer'
-import ListCompareTab from './components/ListCompareTab'
+import TranscriptVisualizerTab from './components/TranscriptVisualizerTab'
+import GenePage from './components/GenePage'
 import TranscriptCompareTab from './components/TranscriptCompareTab'
 import ProteinComparePage from './components/ProteinComparePage'
 import type { FilterState, AssemblyFilter } from './lib/types'
@@ -80,12 +81,7 @@ function DiffPage() {
   )
 }
 
-function ComparePage() {
-  const { data, loading, error } = useGeneData()
-  if (loading) return <div className="flex-1 flex items-center justify-center text-gray-500">Loading…</div>
-  if (error || !data) return <div className="flex-1 p-4 text-red-500">{error ?? 'No data'}</div>
-  return <ListCompareTab data={data} />
-}
+
 
 function TranscriptComparePage() {
   const { data, loading, error } = useGeneData()
@@ -106,11 +102,11 @@ function Nav() {
       <NavLink to="/table" className={({ isActive }) => tabClass(isActive)}>
         Transcript Table
       </NavLink>
-      <NavLink to="/" end className={({ isActive }) => tabClass(isActive)}>
+      <NavLink to="/multi" className={({ isActive }) => tabClass(isActive)}>
         Multiple Transcripts Compare
       </NavLink>
-      <NavLink to="/compare" className={({ isActive }) => tabClass(isActive)}>
-        List Compare
+      <NavLink to="/" end className={({ isActive }) => tabClass(isActive)}>
+        Transcript Visualizer
       </NavLink>
     </nav>
   )
@@ -130,10 +126,16 @@ export default function App() {
           <Route path="/compare-protein" element={
             <ProteinComparePage />
           } />
-          <Route path="/compare" element={
+          <Route path="/gene/:gene" element={
             <>
               <Nav />
-              <ComparePage />
+              <GenePage />
+            </>
+          } />
+          <Route path="/multi" element={
+            <>
+              <Nav />
+              <TranscriptComparePage />
             </>
           } />
           <Route path="/table" element={
@@ -145,7 +147,7 @@ export default function App() {
           <Route path="*" element={
             <>
               <Nav />
-              <TranscriptComparePage />
+              <TranscriptVisualizerTab />
             </>
           } />
         </Routes>

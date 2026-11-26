@@ -1,0 +1,321 @@
+# Problems found and decisions made
+
+Everything here needs a human check. Each entry says what was found, what was done, and
+what alternative was available but not applied.
+
+---
+
+## A. Bugs found in source data
+
+### A1. Cancer hotspots GRCh37 cites the wrong transcript for two genes
+`AMY1A` rows cite `ENST00000330330` (Ensembl says AMY1B) and `CALM1` rows cite
+`ENST00000272298` (CALM2). The GRCh38 copy of the same file cites the correct transcripts,
+so the GRCh37 transcript assignment is wrong, not the gene label.
+
+**Done:** resolved by approved symbol, which gives the correct gene.
+**Impact:** none — the paralogs encode byte-identical proteins (AMY1A/B 511 aa, CALM1/2
+149 aa), and none of these genes are in the universe.
+**Not applied:** reporting upstream to cancerhotspots.org.
+
+### A2. Germline intronic CSVs are malformed
+`Comments` contains unquoted commas, so 106/98/10 rows (of 291/284/33) had 13–17 fields
+instead of 12. Standard CSV parsing shifted every later column — the ClinVar ID column was
+holding comment fragments like `" no RNA study mentioned"` instead of `3892981`.
+
+**Done:** the fields before and after `Comments` are fixed in number, so the overflow is
+folded back deterministically. A per-row validator (valid chromosome, numeric position)
+passes on all 214 repaired rows.
+**Not applied:** asking for a correctly quoted export.
+
+### A3. A malformed RefSeq accession
+`FGF1`'s `FORTE_h19_RefSeq` is `NM_00800` — five digits, so it cannot exist. FGF1's real
+transcript is `NM_000800` (present in both assemblies at version 5).
+
+**Done:** corrected through an explicit, visible `ID_TYPO_FIXES` entry, not silently.
+**Not applied:** leaving it unresolved, which would leave FGF1 with no FORTE transcript.
+
+### A4. Pseudoautosomal transcripts were being merged (my bug, fixed)
+`NM_005088.3` (AKAP17A) is annotated twice in the RefSeq GFF — once on chrX and once on
+chrY, as `rna-NM_005088.3` and `rna-NM_005088.3-2`. Keying transcript models by accession
+merged the two loci, doubling exon counts and CDS length.
+
+**Done:** models are keyed by the GFF row ID; both loci are kept.
+
+### A5. Readthrough and antisense genes were being collapsed (my bug, fixed)
+Resolving gene identity transcript-first merged `BORCS8-MEF2B`→MEF2B, `NME1-NME2`→NME2,
+`DDIT4-AS1`→DDIT4, `MIR6073`→SOX6 and 37 others, because those loci share a transcript with
+a component gene.
+
+**Done:** an already-approved HGNC symbol now beats the transcript. Transcript-first still
+applies when the symbol is not current, which is the case it exists for.
+
+---
+
+## B. Methodology decisions
+
+### B1. The baitset file is probes, not targets — **most important open item**
+`xgen-exome-hyb-panel-v2-probes-hg38.bed` is 415,115 uniform 120 bp probes spaced ~210 bp
+apart. Probe footprints do not tile the captured region, so scoring exon bases strictly
+under a footprint understates coverage badly: only 59 of 882 canonical picks come out fully
+covered, with single-exon genes clustering at 62–71%.
+
+**The padding is my number, not a published one.** IDT does not publish a capture-reach
+figure, and no vendor document specifies 50 bp. I derived it from your own data by sweeping
+the padding and taking the saturation point. Treat it as a defensible estimate, not an
+authority — the only authoritative answer is the targets BED.
+
+**Done:** padding set to **50 bp**, chosen from a sweep rather than convention. Coverage of
+the 882 canonical picks against padding:
+
+| pad | median | picks at 100% |
+|---|---|---|
+| 0 | 0.9506 | 59 |
+| 25 | 1.0000 | 513 |
+| **50** | **1.0000** | **861** |
+| 75 | 1.0000 | 863 |
+| 100 | 1.0000 | 863 |
+| 250 | 1.0000 | 874 |
+
+The curve saturates at 50 bp and then flattens — 100 bp buys 2 more genes, 250 bp buys 13.
+50 bp is also mechanically right: 120 bp probes on a ~210 bp pitch leave designed gaps near
+90 bp, which two neighbours padded 50 bp each close exactly. Going further would credit
+coverage up to 250 bp into introns and hide real gaps.
+
+Both numbers are still reported — `baitset_strict_*` (bases under a footprint, a hard lower
+bound) and `baitset_padded_*`.
+**Not applied:** gap-merging with a threshold — the inter-probe gap distribution is smooth,
+not bimodal, so no threshold cleanly separates within-target from between-target gaps.
+**What would fix it exactly:** IDT's `xgen-exome-hyb-panel-v2-targets-hg38.bed`. Drop it in
+and coverage stops being modelled.
+
+### B2. GTEx cannot match Ensembl 111
+The API exposes GENCODE v26 (`gtex_v8`) and v39 (`gtex_v10`) only. GENCODE v45 = Ensembl 111
+is not offered.
+
+**Done:** `gtex_v10` (v39 ≈ Ensembl 105) as primary, `gtex_v8` as fallback, matching on bare
+ENST, with the dataset recorded per row. Coverage is 892/907 genes, all from v10; the 7
+misses are TRA/TRB/TRD/TRG, RMRP, IGLL5 and BIVM-ERCC5.
+**Note:** v8 and v10 TPMs come from different pipelines and are not comparable.
+
+### B3. OncoKB variants are keyed by (gene, alteration, **setting**)
+You asked for one row per alteration. Somatic and germline curation can disagree in
+substance — CDKN2A p16INK4A `Deletion` is *Oncogenic / Loss-of-function* somatically and
+*Pathogenic / Unknown* in the germline.
+
+**Done:** setting included in the key. Affects exactly 2 alterations out of 11,787 rows.
+**Not applied:** collapsing them, which would blend two different claims into one row.
+
+### B4. Therapeutic columns are index-aligned lists
+Within one variant the actionable dump contributes many (cancer type, level, drugs)
+entries. Joining each column independently would break the correspondence between them, so
+the lists are emitted in matching order — entry *i* of `Cancer Type` goes with entry *i* of
+`Level` and `Drugs(s)`.
+
+### B5. The FORTE inputs are reconstructed, and the reconstruction is circular
+`combine_genes.R` reads `clinical_genes.txt` and `clinical_allowlist_hg19.txt` from paths
+outside the repo. Both are recoverable from `_3`'s own FORTE columns (230 clinical genes,
+195 hg19 allowlist rows) because only the clinical subset ever reaches the output.
+`mane_v1.2_allowlist.txt` was found in `~/Downloads` and verified to be MANE v1.2 cut to
+three columns (19,224/19,316 exact matches, 0 RefSeq mismatches, 92 symbol renames).
+
+**Caveat:** reconstructing from `_3` cannot independently validate `_3`. The lineage check
+does that: every column and gene of `combined_gene_panels.txt` ⊆ `_2` ⊆ `_3`, with exactly
+one cell changed between `_2` and `_3`.
+**Not applied:** a true from-scratch rebuild, which needs the two real FORTE assets.
+OncoKB v7.0 was also unavailable; v7.7 is substituted, affecting only `Oncokb_gene` and
+`Oncogene_or_TSG`.
+
+### B6. GRCh37 is drawn on a GRCh38 axis by liftover
+Validated: 3/3 landmark coordinates exact (BRAF V600E 7:140453136 → 140753336), and
+1,126/1,131 GRCh37 RefSeq transcript starts lift to exactly the GRCh38 annotated start. The
+4 that differ (NF1, REST, NCOA4 ×2) are genuine inter-assembly annotation changes.
+Transcripts that fail to lift are marked `lift_ok: false` and shown as unplaceable rather
+than drawn at wrong coordinates.
+
+### B7. Introns are compressed by default, but intronic variants still appear
+Non-coding regions are hidden by default (UTRs are kept, drawn thinner). Each intron
+collapses to a fixed 14 px block with diagonal hatching so the axis is visibly not to
+scale, and variants inside a compressed intron are placed proportionally within that block
+rather than dropped — otherwise enabling the germline intronic track would show nothing.
+
+### B8. Harmonised files are written to a new tree
+`files/harmonized/` mirrors the source layout; raw downloads are never modified, so the
+pipeline re-runs from a clean tree. **This was never explicitly confirmed** — say if you'd
+rather the source files be rewritten in place.
+
+---
+
+## C. Interpretations of the spec you should check
+
+### C1. "Only keep columns that have a transcript" — I kept `alternate_gene`
+It carries no transcript, but it is gene identity rather than annotation, and it is how
+renamed genes stay traceable. Dropped as instructed: all panel membership booleans,
+`Oncokb_gene`, `Oncogene_or_TSG`, `Diff_Transcripts`, `Outside_Protein_Target`.
+Oncogene/TSG still reaches the app from the merged OncoKB gene file, so nothing is lost.
+
+### C2. Version completion happens in the app data, not in the panel file
+Item 8 says keep the bare transcript when there is no subversion; "Things to notice" item 5
+says complete it and mark with `*`. I read these as different layers: the panel file stays
+faithful, and completion with marks happens where the app consumes it. The panel file does
+carry completed versions since that is where the resolver runs — if you want it left bare
+there, that is a one-line change.
+
+### C3. The `!` mark is mine
+You specified `*` for completions and no mark for GRCh37 borrowing. A third case exists —
+no candidate version anywhere. The version used is the one carried by that assembly's own
+RefSeq annotation release (GRCh37.p13 / Annotation Release 105, or GRCh38.p14 / Annotation
+Release 110), each of which holds exactly one version per accession, so it is that
+release's version rather than an arbitrary newest. It is still a guess rather than a
+borrow, so it keeps the `!` mark on both assemblies, and the tooltip now names the release
+and warns that a version bump can change the protein. 308 cells in the panel file
+(`clinical_refseq` 212, `forte_h19_refseq` 94, `access_heme_refseq` 2).
+
+### C4. The curated note shows on every gene page
+You asked for it when MSKCC GRCh38 is one of the selected lists. It is shown whenever the
+gene has one, since it is curated knowledge regardless of selection. The derived
+"why this transcript won" panel is labelled *derived, not curated* when no note exists.
+
+### C5. Four genes have an Ensembl ID in a RefSeq-named column
+`CCNQ`, `IKZF1`, `RECQL4`, `RTEL1` — `combine_genes.R` copies the DMP isoform override (an
+ENST) into `Clinical_RefSeq_Transcript`. Values are kept as recorded and resolved by their
+real id type; consumers route on the id prefix, not the column name.
+
+---
+
+## D. Findings worth a human decision
+
+### D1. MUTYH — the biggest unreasoned annotation shift (now flagged in the app)
+The GRCh38 canonical pick is 521 aa against a 549 aa clinical transcript, a **−28 residue
+offset** that shifts all 52 annotated OncoKB/hotspot positions. This is the classic MUTYH
+nomenclature problem (p.G396D / p.G382D). **It carries no curation note**, unlike every
+other pick that accepts a shift. `MYH11` (−7, 2 positions) and `HSP90AA1` (−122, 1
+position) are smaller versions of the same.
+
+Concretely, the two OncoKB variants curated on MUTYH move like this:
+
+| clinical frame | chosen (MANE) frame | what it is |
+|---|---|---|
+| p.396 G | p.**368** G | G396D, the common founder variant |
+| p.368 R | p.**340** R | R368Qfs*164 |
+
+So after the switch "p.368" stops meaning R368Qfs*164 and starts meaning the founder
+G396D. 77 OncoKB variants and 399 pathogenic/likely-pathogenic ClinVar variants sit on this
+gene, all curated in the clinical frame.
+
+**Done:** every gene whose OncoKB variants shift now carries a high-severity warning in the
+gene page and a pill in the table, stating the counts and whether a curation note explains
+it. MUTYH's reads *"There is no curation note explaining this."*
+
+### D2. Three clinical RefSeq accessions are retired — successors all exist
+`NM_000838` (GRM1), `NM_015048` (SETD1B), `NM_144993` (TET3) parse correctly and are real,
+but exist in neither assembly's current RefSeq annotation. Searching every file for a
+successor gives a clean answer in all three cases — and in each one it is the MANE Select
+transcript that MSKCC GRCh38 has already adopted:
+
+| gene | retired clinical | successor | already used by |
+|---|---|---|---|
+| GRM1 | NM_000838 | NM_001278064.2 | MANE Select, MSKCC GRCh38 |
+| SETD1B | NM_015048 | NM_001353345.2 | MANE Select, MSKCC GRCh38 |
+| TET3 | NM_144993 | NM_001287491.2 | MANE Select, MSKCC GRCh38 |
+
+So no clinical transcript is actually stranded — the GRCh38 pick already points at the
+replacement. Side finding: OncoKB and ACCESS Heme still reference dead accessions for these
+genes (SETD1B as `XM_005253858.3`, which is itself absent from GRCh38.p14, and TET3 as
+`NM_144993`).
+
+`ENST00000376117` (LTB) is retired in Ensembl with no direct successor; `ENST00000622429`
+(ARID3B), `ENST00000616182` (H2BC17) and `ENST00000605844` (TAF15) exist in GRCh38 but not
+in the GRCh37 release they are recorded against.
+
+**Successor selection is now systematic**, not hand-picked.
+`scripts/find_retired_transcripts.py` scans every id referenced by any list (4,955 of them)
+against the annotation of the assembly it is recorded against, and proposes a successor by
+ranked rule, recording which rule fired:
+
+1. MANE Select for the gene, **protein-identical** to the retired transcript (strongest —
+   nothing curated against the old id needs renumbering)
+2. MANE Select for the gene, protein differs or cannot be compared
+3. the transcript MSKCC GRCh38 already uses
+4. the surviving transcript most similar in protein sequence
+5. the longest surviving transcript
+6. none found
+
+It separates two problems that look alike. **11 ids are withdrawn** (absent from both
+assemblies) and need a replacement; **5 are merely recorded against the wrong assembly** —
+alive in the other one, so the transcript is fine and only the label is wrong.
+
+The scan found more than the three I first reported. Notably **`NM_020732` (ARID1B) is
+withdrawn and referenced by four lists at once** — clinical RefSeq, lv7 DMP isoform, ACCESS
+Heme and the MSKCC GRCh37 overrides. OncoKB and ACCESS Heme also carry withdrawn predicted
+models: `XM_005253858` (SETD1B), `XM_011521429` (NUTM1), `XM_005252950` (NUP98),
+`XM_011538481` (HDAC7).
+
+**All of these raise a warning in the app**, carrying the successor and the rule that chose
+it, plus the list of sources that still reference the dead id.
+
+### D3. OncoKB variants: nothing is lost, 183 shift across 10 genes
+`scripts/check_oncokb_preservation.py` maps every OncoKB variant from the frame OncoKB
+curated it in onto the chosen GRCh38 transcript. Across 9,524 variants in 333 genes:
+
+| outcome | variants |
+|---|---|
+| preserved (same codon, same residue) | 9,341 |
+| renumbered | 183 |
+| **lost entirely** | **0** |
+| lands on a different residue | 0 |
+
+So no OncoKB variant is dropped by any GRCh38 pick. 323 of 333 genes are completely clean.
+The 10 that renumber:
+
+| gene | shifted | of which Oncogenic / Likely Oncogenic | curator note? |
+|---|---|---|---|
+| **MUTYH** | **65** | **8** | **no** |
+| NF1 | 39 | 9 | yes |
+| FGFR1 | 39 | 0 | yes |
+| CIC | 17 | 17 | yes |
+| ROS1 | 15 | 10 | yes |
+| **ETNK1** | **3** | **2** | **no** |
+| **MECOM** | **2** | **0** | **no** |
+| PBRM1 | 1 | 1 | yes |
+| RAC1 | 1 | 1 | yes |
+| RBM10 | 1 | 1 | yes |
+
+Per-variant detail for all 183 is in `files/output/oncokb_preservation_variants_grch38.tsv`
+(gene, protein change, position in each frame, outcome, oncogenicity, level, setting).
+
+**An earlier version of this check was wrong and the correction matters.** It reported
+FGFR1 as having 1 lost variant and 2 landing on a different residue. Both were artefacts of
+trusting OncoKB's `GRCh38 Isoform` column. OncoKB names both an Ensembl and a RefSeq
+transcript per gene and they do not always agree:
+
+| gene | Ensembl named | hosts | RefSeq named | hosts | frame used |
+|---|---|---|---|---|---|
+| FGFR1 | ENST00000425967 (828 aa) | 4/39 | NM_001174067 (853 aa) | **39/39** | RefSeq |
+| ETNK1 | ENST00000671733 (452 aa) | **3/3** | NM_018638 (363 aa) | 1/3 | Ensembl |
+| NTHL1 | ENST00000219066 (312 aa) | **16/16** | NM_002528 (304 aa) | 0/16 | Ensembl |
+| SRC | ENST00000358208 (553 aa) | 0/1 | NM_198291 (536 aa) | **1/1** | RefSeq |
+
+The check now picks whichever named transcript actually hosts the protein changes, and
+reports the disagreement as a finding in its own right. FGFR1's "lost" R840Q was simply
+past the end of the 828 aa transcript OncoKB named — it sits comfortably on the 853 aa one
+it was really curated against.
+
+### D4. The canonical-pick rules explain everything, but order matters
+Replaying them over all 889 rows explains **all 882 picks that have a transcript, with zero
+unexplained**. The rules work as exception tests against a MANE Select default, not as a
+seven-step ladder: 854 picks are MANE Select and every one of the 28 deviations carries a
+note. Two corrections to the written order — rule 5 (ClinVar) acts as a *veto on loss* and
+not a preference for "more", and within rule 7 "identical to clinical GRCh37" is far
+stronger than "higher GTEx", which is a last tiebreak.
+
+### D5. Baitset gaps on real picks
+With the padded model, 8 canonical picks are below 99% coverage: `H3P6` (0%, a pseudogene
+with no probes), `MGAM` (67.7%), `MRTFA` (92.2%), `PBRM1` (96.8%), `REL` (97.4%), `AR`
+(97.6%), `ARID1B` (97.9%), `SMARCA2` (98.8%).
+
+### D6. CDS/protein disagreements
+1,748 GRCh38 transcripts have `cds_length != 3*(protein+1)`: 1,322 are partial CDS
+(Ensembl fragment transcripts), 425 have no annotated stop codon, and **1 is a genuine
+disagreement** — `NM_012234.7` (RYBP), whose GRCh38 CDS spells 219 codons against a 228 aa
+record. That matches the existing curation note for RYBP. GRCh37 has 8 such cases, mostly
+pseudoautosomal.

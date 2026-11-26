@@ -1,7 +1,20 @@
 node_modules/
+__pycache__/
+*.pyc
 dist/
 .DS_Store
 
 # Large generated/reference data files
 files/input/
 files/output/
+
+# Derived app bundle (rebuild with scripts/build_app_data.py)
+public/data/v2/
+
+# Derived data: all of it rebuilds from files/ via scripts/ (see docs/PIPELINE.md)
+files/harmonized/
+files/annotations/oncokb/output/
+files/annotations/germline_intronic_variants/output/
+files/annotations/gtex/
+files/isoform/clinical/output/
+files/isoform/clinical/reconstructed/
