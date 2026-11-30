@@ -1030,7 +1030,7 @@ def main():
     index = {
         "meta": {
             "ensembl_version": 111, "ensembl_grch37_version": 87,
-            "mane_version": "1.2", "gtex_dataset": "gtex_v10 (GENCODE v39)",
+            "mane_version": "1.2", "gtex_dataset": "gtex_v11 (GENCODE v47)",
             "refseq_grch37": "GRCh37.p13", "refseq_grch38": "GRCh38.p14",
             "gene_count": len(index_genes),
             "lists": [{"key": k, "label": label, "assembly": a} for k, label, a in LISTS],
