@@ -104,7 +104,8 @@ class VersionResolver:
                 with open(path, encoding="utf-8") as fh:
                     next(fh, None)
                     for line in fh:
-                        base, versions, latest = line.rstrip("\n").split("\t")
+                        # 4th column (release provenance) is informational
+                        base, versions, latest = line.rstrip("\n").split("\t")[:3]
                         index[base] = (
                             {int(v) for v in versions.split(",") if v},
                             int(latest),
@@ -188,3 +189,125 @@ class VersionResolver:
     def report(self, prefix="  "):
         for key in sorted(self.stats):
             print(f"{prefix}{key:<48} {self.stats[key]}")
+
+
+class ProteinIndex:
+    """Protein sequences keyed by the FULL versioned transcript id.
+
+    Keying on the bare accession is wrong and silently destroys the differences this tool
+    exists to find. A RefSeq version bump can change the protein: MYD88's NM_002468.4 is
+    309 aa with L at 265, while NM_002468.5 is 296 aa with L at 252 -- the exact 13-residue
+    shift the curator recorded as "L265P would become L252P". Collapsing both to
+    "NM_002468" made the clinical and GRCh38 transcripts look identical.
+
+    Across the prebuilt tables 1,643 GRCh37 and 1,760 GRCh38 RefSeq accessions carry more
+    than one version with a different protein, so this is systematic rather than isolated.
+    Ensembl tables carry one version per accession and are unaffected.
+
+    Lookup takes the exact version when it is known. A bare id falls back to the newest
+    version on record, and the fallback is counted so it can be reported rather than
+    assumed harmless.
+    """
+
+    def __init__(self):
+        self.by_version = {}          # "NM_002468.4" -> sequence
+        self._by_base = defaultdict(dict)   # "NM_002468" -> {4: seq, 5: seq}
+        self.gene_of = {}             # "NM_002468.4" -> gene symbol
+        self.fallbacks = 0
+        self.misses = 0
+        self.conflicts = []
+
+    def add(self, transcript_id, sequence, gene=""):
+        base, version = split_id(transcript_id)
+        if not base:
+            return
+        key = f"{base}.{version}" if version is not None else base
+        self.by_version[key] = sequence
+        self.gene_of[key] = gene
+        if version is not None:
+            self._by_base[base][version] = sequence
+
+    def get(self, transcript_id, default=""):
+        base, version = split_id(transcript_id)
+        if not base:
+            return default
+        if version is not None:
+            found = self.by_version.get(f"{base}.{version}")
+            if found is not None:
+                return found
+        versions = self._by_base.get(base)
+        if not versions:
+            self.misses += 1
+            return self.by_version.get(base, default)
+        self.fallbacks += 1
+        return versions[max(versions)]
+
+    def has_exact(self, transcript_id):
+        base, version = split_id(transcript_id)
+        return version is not None and f"{base}.{version}" in self.by_version
+
+    def versions_of(self, base_id):
+        return dict(self._by_base.get(base_id, {}))
+
+
+    def load(self, path, id_column, prefer=True):
+        """Add a table. prefer=False only fills gaps, leaving existing entries alone."""
+        import csv as _csv
+        _csv.field_size_limit(10_000_000)
+        if not os.path.exists(path):
+            return self
+        with open(path, encoding="utf-8") as fh:
+            for row in _csv.DictReader(fh, delimiter="\t"):
+                tid = row[id_column]
+                sequence = row.get("protein_sequence") or ""
+                base, version = split_id(tid)
+                if not base:
+                    continue
+                key = f"{base}.{version}" if version is not None else base
+                existing = self.by_version.get(key)
+                if existing:
+                    if sequence and existing and sequence != existing:
+                        self.conflicts.append((key, len(existing), len(sequence)))
+                    if not prefer and existing:
+                        continue
+                    if prefer and not sequence:
+                        continue
+                self.add(tid, sequence, row.get("gene_symbol", ""))
+        return self
+
+
+def load_protein_index(path, id_column):
+    """Build a ProteinIndex from one of the files/output/*_transcripts_*.tsv tables."""
+    return ProteinIndex().load(path, id_column)
+
+
+def load_refseq_protein_index(out_dir, assembly=None):
+    """RefSeq proteins, assembled from every available source in order of reliability.
+
+    A RefSeq accession.version names one transcript sequence. Which assembly it happens to
+    be annotated on does not change the protein it encodes, so there is one correct answer
+    per accession.version and the assembly argument is accepted only for call-site clarity.
+
+    Order matters and is evidence-based. The GRCh38 table is loaded first because where the
+    two tables disagree, GRCh38 is right: all 14 disagreements were checked against the
+    GenBank record at NCBI and GRCh38 matched in 14 of 14 (ERN2 NM_033266.3 926 aa not 974,
+    FNDC5 NM_153756.2 212 aa not 137, PELP1 NM_014389.2 1180 aa not 1130, and so on). The
+    GRCh37 table looks to have been translated from the GRCh37 genome, so it inherits
+    assembly defects that GRCh38 fixed. The GRCh37 table additionally carries 8
+    accession.versions on more than one row with different sequences; GRCh38 carries none.
+
+    GRCh37 then fills accessions GRCh38 never had, and the NCBI archive fills versions no
+    local release carries at all.
+    """
+    index = ProteinIndex()
+    index.load(os.path.join(out_dir, "refseq_transcripts_grch38.tsv"),
+               "refseq_transcript_id")
+    index.load(os.path.join(out_dir, "refseq_transcripts_grch37.tsv"),
+               "refseq_transcript_id", prefer=False)
+    # Versions no local release carries, pulled from NCBI by
+    # scripts/fetch_archived_refseq.py. Without these the nearest version is substituted,
+    # which for EP400's NM_015409.3 differs from .5 by a residue.
+    index.load(os.path.join(os.path.dirname(out_dir), "annotations", "refseq_archive",
+                            "archived_refseq_proteins.tsv"),
+               "refseq_transcript_id", prefer=False)
+    return index

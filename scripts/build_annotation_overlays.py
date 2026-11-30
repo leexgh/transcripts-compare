@@ -82,6 +82,13 @@ FLANK = 50
 # further buys 13 more genes out of 882 while crediting coverage up to 250bp into introns,
 # so it would hide real gaps rather than reveal them.
 PROBE_PADDING = 50
+# Above this exon length a probe at one end cannot reach the other, so partial footprint
+# coverage reflects a real capture gap rather than probe spacing. Set at roughly twice the
+# capture reach assumed above.
+LARGE_EXON = 500
+# Only count a large exon's gap when enough sequence is actually untiled to matter --
+# 200 bases is ~67 codons. Below that the gap is probe spacing, which capture reach closes.
+UNTILED_BASES = 200
 
 PATHOGENIC = "pathogenic"
 LIKELY_PATHOGENIC = "likely_pathogenic"
@@ -365,8 +372,25 @@ def main():
                     entry[f"baitset_{label}_exons_not_fully_covered"] = uncovered
                     entry[f"baitset_{label}_fully_covered"] = (
                         "TRUE" if total_bases and covered == total_bases else "FALSE")
+                # The question that actually matters per exon: is it targeted at all?
+                # For an exon shorter than roughly twice the capture reach, any probe
+                # overlap means the whole exon is pulled down, so partial footprint
+                # coverage is an artefact. That stops being true for large exons, where
+                # the untiled middle is genuinely not captured -- hence the second count.
+                missed, big_partial = 0, 0
+                for s, e in target:
+                    length = e - s + 1
+                    c = covered_bases(baits_strict, chrom, s, e)
+                    if c == 0:
+                        missed += 1
+                    elif length > LARGE_EXON and (length - c) > UNTILED_BASES:
+                        big_partial += 1
+                entry["baitset_exons_untargeted"] = missed
+                entry["baitset_large_exons_partial"] = big_partial
             else:
                 entry["baitset_target_bases"] = ""
+                entry["baitset_exons_untargeted"] = ""
+                entry["baitset_large_exons_partial"] = ""
                 for label in ("strict", "padded"):
                     for c in ("covered_bases", "covered_fraction",
                               "exons_not_fully_covered", "fully_covered"):
@@ -388,6 +412,13 @@ def main():
                            if r[f"baitset_{label}_fully_covered"] == "TRUE")
                 print(f"    baitset ({label}) fully covers the coding exons of "
                       f"{full}/{len(rows_out)} GRCh38 transcripts")
+            untargeted = sum(1 for r in rows_out
+                             if str(r["baitset_exons_untargeted"] or "0") != "0")
+            bigpart = sum(1 for r in rows_out
+                          if str(r["baitset_large_exons_partial"] or "0") != "0")
+            print(f"    transcripts with an exon no probe touches at all: {untargeted}")
+            print(f"    transcripts with a >{LARGE_EXON}bp exon missing >{UNTILED_BASES}bp "
+                  f"of tiling: {bigpart}")
 
 
 if __name__ == "__main__":

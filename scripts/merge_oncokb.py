@@ -52,6 +52,10 @@ OUT = os.path.join(FILES, "annotations", "oncokb", "output")
 ISOFORM = os.path.join(FILES, "harmonized", "isoform")
 
 JOIN = " | "
+# OncoKB's canonical transcript is Ensembl, and its ids are published bare. A GRCh37 id is
+# the Ensembl 87 (GRCh37 archive) transcript; a GRCh38 id is Ensembl 111. Versions are
+# added from those maps so nothing downstream has to match on a bare accession.
+ENSEMBL_RELEASE_FOR = {"GRCh37 Isoform": "GRCh37", "GRCh38 Isoform": "GRCh38"}
 IDENTITY = ["current_gene_symbol", "hgnc_id", "ensembl_gene_id", "entrez_gene_id"]
 TRANSCRIPT_COLS = ["GRCh37 Isoform", "GRCh37 RefSeq", "GRCh38 Isoform", "GRCh38 RefSeq"]
 
@@ -108,6 +112,7 @@ def merge_genes():
         by_gene[row["current_gene_symbol"]]["genelist"].append(row)
 
     header = (IDENTITY + shared + curated_only + genelist_only
+              + [f"{c} Versioned" for c in ENSEMBL_RELEASE_FOR]
               + ["in_curated_genes", "in_cancer_gene_list", "source_row_count"])
     out_rows = []
     for gene in sorted(by_gene):
@@ -127,6 +132,7 @@ def merge_genes():
         row["source_row_count"] = str(len(allrows))
         out_rows.append(row)
 
+    add_isoform_versions(out_rows)
     write(os.path.join(OUT, "oncokb_genes_merged.tsv"), header, out_rows)
     both = sum(1 for r in out_rows
                if r["in_curated_genes"] == "TRUE" and r["in_cancer_gene_list"] == "TRUE")
@@ -158,6 +164,7 @@ def merge_variants():
         by_var[key(row)]["actionable"].append(row)
 
     header = (IDENTITY + shared + annotated_only + ALIGNED
+              + [f"{c} Versioned" for c in ENSEMBL_RELEASE_FOR]
               + ["in_annotated", "in_actionable", "actionable_entry_count"])
     out_rows = []
     for k in sorted(by_var):
@@ -176,6 +183,7 @@ def merge_variants():
         row["actionable_entry_count"] = str(len(group["actionable"]))
         out_rows.append(row)
 
+    add_isoform_versions(out_rows)
     write(os.path.join(OUT, "oncokb_variants_merged.tsv"), header, out_rows)
     split = defaultdict(int)
     for r in out_rows:
@@ -203,7 +211,7 @@ def load_protein_sequences():
         with open(path, encoding="utf-8") as fh:
             for row in csv.DictReader(fh, delimiter="\t"):
                 seqs[(build, row["ensembl_transcript_id"].split(".")[0])] = \
-                    row["protein_sequence"]
+                    row["protein_sequence"]   # Ensembl tables carry one version each
     return seqs
 
 
@@ -294,6 +302,26 @@ def write(path, header, rows):
         writer.writeheader()
         writer.writerows(rows)
     print(f"    wrote {os.path.relpath(path, ROOT)} ({len(rows)} rows)")
+
+
+def add_isoform_versions(rows):
+    """Add '<col> Versioned' for each OncoKB Ensembl isoform column."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from lib_ids import VersionResolver
+    resolver = VersionResolver()
+    stats = defaultdict(int)
+    for row in rows:
+        for column, assembly in ENSEMBL_RELEASE_FOR.items():
+            raw = (row.get(column) or "").strip()
+            if not raw:
+                row[f"{column} Versioned"] = ""
+                continue
+            completed, _ = resolver.resolve(raw, assembly)
+            row[f"{column} Versioned"] = completed
+            stats[f"{assembly} versioned" if "." in completed
+                  else f"{assembly} not in the release"] += 1
+    print(f"    isoform versions: {dict(stats)}")
+    return rows
 
 
 def main():

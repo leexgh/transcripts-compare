@@ -21,6 +21,17 @@ export interface GtexEntry {
   max:        number
   max_tissue: string
   dataset:    string
+  /** 1 = highest mean expression among ALL transcripts GTEx reports for this gene */
+  rank?:                       number
+  gene_transcripts_in_gtex?:   number
+  gene_top_mean?:              number | null
+}
+
+export interface PositionOutcome {
+  preserved: number
+  shifted:   number
+  lost:      number
+  total:     number
 }
 
 export interface TranscriptRecord {
@@ -30,6 +41,8 @@ export interface TranscriptRecord {
   type:            IdType
   lists:           string[]
   mane:            ManeStatus
+  /** Set when the accession is MANE but at a different version than this record. */
+  mane_other_version?: ManeStatus
   chrom:           string
   strand:          '+' | '-' | ''
   tx_start:        number | null
@@ -46,10 +59,21 @@ export interface TranscriptRecord {
   protein_length:  number | null
   biotype:         string
   gtex:            GtexEntry | null
+  /** Context for a transcript GTEx has no entry for, so the gap can explain itself. */
+  gtex_absent?: {
+    gene_transcripts_in_gtex: number
+    gene_top_mean:            number
+    reason:                   string
+    nearest:                  { base: string; aa: number; aa_delta: number
+                                mean: number; rank?: number } | null
+  }
   baitset_fraction: string
   baitset_exons_uncovered: string
   clinvar_path_lp_coding: string
   modelled:        boolean
+  protein:         string
+  oncokb_positions?:   PositionOutcome
+  hotspots_positions?: PositionOutcome
   lifted_exon_starts?: number[]
   lifted_exon_ends?:   number[]
   lifted_tx_start?:    number
@@ -60,6 +84,8 @@ export interface TranscriptRecord {
 }
 
 export interface OncoKbVariant {
+  /** versioned transcript id -> codon this variant sits at on that transcript */
+  placed?:        Record<string, number | null>
   alteration:     string
   protein_change: string
   position:       number | null
@@ -74,6 +100,8 @@ export interface OncoKbVariant {
 }
 
 export interface HotspotVariant {
+  assembly?:      Assembly
+  placed?:        Record<string, number | null>
   residue:       string
   position:      number | null
   ref_aa:        string
@@ -107,9 +135,111 @@ export interface ClinvarColumns {
 }
 
 export interface Warning {
-  level: 'high' | 'medium' | 'low'
-  code:  string
+  level:        'high' | 'medium' | 'low'
+  code:         string
+  text:         string
+  detail_kind?: string
+  /** Set when the warning concerns one specific transcript, so it can be scoped to the
+   *  pair a user has actually selected rather than every transcript the gene touches. */
+  transcript?:  string
+}
+
+export interface AnnotationChange {
+  code:  'oncokb_shift' | 'oncokb_loss' | 'hotspot_shift' | 'hotspot_loss'
+       | 'clinvar_loss' | 'clinvar_gain'
+  label: string
   text:  string
+  count: number
+}
+
+/**
+ * What actually changes between two transcripts, derived from their own position
+ * profiles rather than from any fixed reference comparison.
+ *
+ * Each transcript carries [preserved, shifted, lost] measured against the clinical GRCh37
+ * protein. Going from A to B, a position "moves" when the two profiles disagree about it,
+ * so identical transcripts produce nothing at all — which is the point: a precomputed
+ * gene-level warning fired even when both lists chose the same transcript.
+ */
+/**
+ * Compare one annotation's codon on A against its codon on B.
+ *
+ * Each annotation is anchored once on the transcript it was curated against and then
+ * placed on every transcript of the gene, so this is a direct A -> B question and works
+ * across assemblies: a protein alignment does not depend on the genome build. 0 means the
+ * annotation has no counterpart on that transcript.
+ */
+export function comparePlacements(a: number[] | undefined, b: number[] | undefined) {
+  if (!a || !b) return { preserved: 0, shifted: 0, lost: 0, gained: 0, total: 0 }
+  let preserved = 0, shifted = 0, lost = 0, gained = 0
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] && b[i]) (a[i] === b[i] ? preserved++ : shifted++)
+    else if (a[i] && !b[i]) lost++
+    else if (!a[i] && b[i]) gained++
+  }
+  return { preserved, shifted, lost, gained, total: Math.min(a.length, b.length) }
+}
+
+export function annotationChanges(
+  a: { ok: number[]; hs: number[]; cv: number } | undefined,
+  b: { ok: number[]; hs: number[]; cv: number } | undefined,
+  okPos?: { a?: number[]; b?: number[] },
+  hsPos?: { a?: number[]; b?: number[] },
+): AnnotationChange[] {
+  if (!a || !b) return []
+  const out: AnnotationChange[] = []
+  const add = (
+    code: AnnotationChange['code'], label: string, count: number, text: string,
+  ) => { if (count > 0) out.push({ code, label, text, count }) }
+
+  const ok = comparePlacements(okPos?.a, okPos?.b)
+  const hs = comparePlacements(hsPos?.a, hsPos?.b)
+  add('oncokb_shift', 'OncoKB shift', ok.shifted,
+      `${ok.shifted} of ${ok.total} OncoKB variant(s) sit at a different codon on B`)
+  add('oncokb_loss', 'OncoKB lost', ok.lost,
+      `${ok.lost} of ${ok.total} OncoKB variant(s) have no counterpart on B`)
+  add('hotspot_shift', 'Hotspot shift', hs.shifted,
+      `${hs.shifted} of ${hs.total} cancer hotspot(s) sit at a different codon on B`)
+  add('hotspot_loss', 'Hotspot lost', hs.lost,
+      `${hs.lost} of ${hs.total} cancer hotspot(s) have no counterpart on B`)
+  add('clinvar_loss', 'ClinVar loss', Math.max(0, a.cv - b.cv),
+      `${Math.max(0, a.cv - b.cv)} fewer pathogenic/likely pathogenic ClinVar variant(s) fall in B's coding exons (${a.cv} → ${b.cv})`)
+  add('clinvar_gain', 'ClinVar gain', Math.max(0, b.cv - a.cv),
+      `${Math.max(0, b.cv - a.cv)} more pathogenic/likely pathogenic ClinVar variant(s) fall in B's coding exons (${a.cv} → ${b.cv})`)
+  return out
+}
+
+/**
+ * Warnings about the SOURCE annotation rather than about the comparison.
+ *
+ * These describe OncoKB's own data — a variant at a position no transcript carries, or
+ * numbering that does not follow the transcript OncoKB declares. They are true regardless
+ * of which two lists are selected, so they do not belong on a per-row "what to look at"
+ * tag: they fired even when both lists chose the same transcript. Shown on the gene page
+ * under their own heading instead.
+ */
+export const SOURCE_ANNOTATION_CODES = new Set([
+  'oncokb_unlocatable', 'oncokb_frame_disagreement',
+])
+
+/** Warnings relevant to the selected pair: gene-level ones, plus those naming A or B. */
+export function warningsFor(
+  all: Warning[], ids: (string | undefined)[], includeSourceNotes = true,
+): Warning[] {
+  const selected = new Set(ids.filter(Boolean).map(id => stripMark(id as string)))
+  return all.filter(w =>
+    (includeSourceNotes || !SOURCE_ANNOTATION_CODES.has(w.code))
+    && (!w.transcript || selected.has(stripMark(w.transcript))))
+}
+
+export interface OncoKbShift {
+  change:       string
+  from:         string
+  to:           string
+  outcome:      string
+  oncogenicity: string
+  level:        string
+  explanation:  string
 }
 
 export interface GeneShard {
@@ -127,8 +257,9 @@ export interface GeneShard {
     clinvar:           ClinvarColumns
     germline_intronic: GermlineVariant[]
   }
-  baitset:  [number, number][]
-  warnings: Warning[]
+  baitset:       [number, number][]
+  warnings:      Warning[]
+  oncokb_shifts: OncoKbShift[]
   audit:    Record<string, string> | null
 }
 
@@ -142,6 +273,15 @@ export interface IndexGene {
   picks:           Record<string, { ensembl: string; refseq: string }>
   counts:          { oncokb: number; hotspots: number; clinvar_path_lp: number; germline_intronic: number }
   warnings:        Warning[]
+  /** versioned transcript id -> MANE status, for tagging picks in the table */
+  mane:            Record<string, ManeStatus>
+  /** versioned transcript id -> annotation outcome, for table-level filtering.
+   *  ok / hs are [preserved, shifted, lost]; cv is pathogenic+LP ClinVar in coding exons. */
+  tx:              Record<string, { ok: number[]; hs: number[]; cv: number }>
+  /** transcript id -> codon of each hotspot on that transcript (0 = not present) */
+  hs_pos:          Record<string, number[]>
+  /** transcript id -> codon of each OncoKB variant on that transcript (0 = not present) */
+  ok_pos:          Record<string, number[]>
   pairs:           Record<string, number>
 }
 
@@ -168,8 +308,20 @@ export function stripMark(id: string): string {
   return (id || '').replace(/[*!]+$/, '')
 }
 
+/**
+ * The accession without its version.
+ *
+ * Only safe for grouping and for sources that publish bare ids (cancer hotspots name
+ * transcripts without a version). It must never decide whether two transcripts are the
+ * same: NM_002468.4 is 309 aa and NM_002468.5 is 296 aa. Use sameTranscript() for that.
+ */
 export function baseId(id: string): string {
   return stripMark(id).split('.')[0]
+}
+
+/** Identity comparison. Two ids are the same transcript only at the same version. */
+export function sameTranscript(a: string, b: string): boolean {
+  return !!a && !!b && stripMark(a) === stripMark(b)
 }
 
 /** '*' = version completed, '!' = version guessed from the reference. */
@@ -185,15 +337,22 @@ export function pickFor(gene: IndexGene, listKey: string): string {
   return pick.ensembl || pick.refseq || ''
 }
 
+/**
+ * Pair keys carry the version on both sides.
+ *
+ * Dropping it collides across assemblies: MYD88 has NM_002468.4 (309 aa, GRCh37) and
+ * NM_002468.5 (296 aa, GRCh38), which are 13 residues apart. Keyed by accession alone one
+ * pair overwrites the other and the difference disappears.
+ */
 export function pairKey(a: string, b: string): string {
-  const [x, y] = [baseId(a), baseId(b)].sort()
+  const [x, y] = [stripMark(a), stripMark(b)].sort()
   return `${x}|${y}`
 }
 
 /** Protein differences between two picks, or null when either is missing/unaligned. */
 export function pairDiff(gene: IndexGene, aId: string, bId: string): number | null {
   if (!aId || !bId) return null
-  const a = baseId(aId), b = baseId(bId)
+  const a = stripMark(aId), b = stripMark(bId)
   if (a === b) return 0
   const value = gene.pairs?.[pairKey(a, b)]
   return value === undefined ? null : value

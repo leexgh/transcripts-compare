@@ -88,8 +88,9 @@ def load_proteins(name, id_col):
         return out
     with open(path, encoding="utf-8") as fh:
         for row in csv.DictReader(fh, delimiter="\t"):
-            out[row[id_col].split(".")[0]] = (row["gene_symbol"],
-                                              row["protein_sequence"] or "")
+            # keyed by accession on purpose here: a retired id has no surviving version
+            out.setdefault(row[id_col].split(".")[0],
+                           (row["gene_symbol"], row["protein_sequence"] or ""))
     return out
 
 
@@ -109,6 +110,9 @@ def load_existing():
             with open(path, encoding="utf-8") as fh:
                 next(fh, None)
                 for line in fh:
+                    # the index now spans every RefSeq release present, so an accession
+                    # retired from the newest GFF but alive in an older one counts as
+                    # present rather than withdrawn
                     existing[assembly].add(line.split("\t", 1)[0])
     return existing
 

@@ -1,7 +1,7 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react'
 import {
   buildScale, exonsOn38, cdsOn38, mergeIntervals, codonToGenomic,
-  CLINVAR_COLORS, CLINVAR_LABELS, CLINVAR_CLASSES, maneLabel, stripMark,
+  CLINVAR_COLORS, CLINVAR_LABELS, CLINVAR_CLASSES, maneLabel, stripMark, baseId,
   type GeneShard, type TranscriptRecord, type Scale,
 } from '../lib/visualizer'
 
@@ -38,6 +38,15 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
   )
   const [tip, setTip] = useState<Tip | null>(null)
   const [width, setWidth] = useState(900)
+  // Zoom multiplies the drawing width and the host scrolls; the coordinate transform is
+  // rebuilt at the new width so exon boundaries stay exact rather than being scaled.
+  const [zoom, setZoom] = useState(1)
+  const [drag, setDrag] = useState<{ x0: number; x1: number } | null>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  // Where the view should settle after a zoom, as a fraction of the drawing width. Applied
+  // once the SVG has been laid out at the new width, so the dragged region ends up centred
+  // instead of the scroll position staying where it was.
+  const pendingCentre = useRef<number | null>(null)
   const hostRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -61,10 +70,10 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
     const start = union.length ? union[0][0] : (shard.locus.start ?? 0)
     const end = union.length ? union[union.length - 1][1] : (shard.locus.end ?? 1)
     return {
-      scale: buildScale(union, start, end, width, compress),
+      scale: buildScale(union, start, end, width * zoom, compress),
       locus: { start, end },
     }
-  }, [placeable, width, compress, shard.locus])
+  }, [placeable, width, zoom, compress, shard.locus])
 
   const chrom = shard.locus.chrom
 
@@ -77,9 +86,11 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
     if (!referenceTranscript) return []
     return shard.annotations.oncokb.flatMap(v => {
       if (!v.position) return []
+      // OncoKB and cancer hotspots publish transcript ids without a version, so this one
+      // match is necessarily on the accession. Everything that compares sequences uses the
+      // full versioned id.
       const host = placeable.find(t =>
-        stripMark(t.id).split('.')[0] === (v.grch38_isoform || '').split('.')[0])
-        ?? referenceTranscript
+        baseId(t.id) === baseId(v.grch38_isoform || '')) ?? referenceTranscript
       const g = codonToGenomic(host, v.position)
       if (g === null) return []
       return [{ g, v, host }]
@@ -91,8 +102,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
     return shard.annotations.hotspots.flatMap(h => {
       if (!h.position) return []
       const host = placeable.find(t =>
-        stripMark(t.id).split('.')[0] === (h.transcript_id || '').split('.')[0])
-        ?? referenceTranscript
+        baseId(t.id) === baseId(h.transcript_id || '')) ?? referenceTranscript
       const g = codonToGenomic(host, h.position)
       if (g === null) return []
       return [{ g, h, host }]
@@ -120,6 +130,36 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
     setTip({ x: e.clientX - (host?.left ?? 0) + 12, y: e.clientY - (host?.top ?? 0) + 12, lines })
   }
 
+  useEffect(() => {
+    const host = scrollRef.current
+    if (!host || pendingCentre.current === null) return
+    const target = pendingCentre.current * scale.width
+    host.scrollLeft = Math.max(0, target - host.clientWidth / 2)
+    pendingCentre.current = null
+  }, [scale.width])
+
+  // Row geometry is computed once and shared by the label column and the plot, so the two
+  // SVGs stay aligned no matter how many tracks are enabled.
+  const labelRows: { key: string; y: number; primary: string; secondary: string; bold: boolean }[] = []
+  {
+    let ly = headerH
+    for (const t of placeable) {
+      labelRows.push({
+        key: `${t.base}-${t.assembly}`,
+        y: ly,
+        primary: stripMark(t.id).slice(0, 24),
+        secondary: `${t.assembly}${t.mane ? ` · ${maneLabel(t.mane)}` : ''}`
+          + `${t.strand ? ` · ${t.strand}` : ''}`,
+        bold: highlight.has(t.base),
+      })
+      ly += ROW_H + 4
+    }
+    for (const key of activeTracks) {
+      labelRows.push({ key, y: ly, primary: TRACK_LABELS[key], secondary: '', bold: false })
+      ly += ROW_H + TRACK_GAP
+    }
+  }
+
   let y = headerH
 
   return (
@@ -127,8 +167,25 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-3 py-2 text-xs">
         <label className="flex items-center gap-1.5 cursor-pointer">
           <input type="checkbox" checked={!compress} onChange={() => setCompress(c => !c)} />
-          <span>Show non-coding regions (true genomic scale)</span>
+          <span>Show non-coding regions</span>
         </label>
+        <span className="text-gray-300">|</span>
+        <span className="flex items-center gap-1">
+          <span className="text-gray-500">Zoom</span>
+          <button onClick={() => setZoom(z => Math.max(1, +(z / 1.5).toFixed(3)))}
+                  disabled={zoom <= 1}
+                  className="rounded border px-1.5 leading-5 disabled:opacity-40 hover:bg-gray-50"
+                  title="Zoom out">−</button>
+          <span className="w-10 text-center tabular-nums">{zoom.toFixed(1)}×</span>
+          <button onClick={() => setZoom(z => Math.min(40, +(z * 1.5).toFixed(3)))}
+                  className="rounded border px-1.5 leading-5 hover:bg-gray-50"
+                  title="Zoom in">+</button>
+          <button onClick={() => { pendingCentre.current = null; setZoom(1) }}
+                  disabled={zoom === 1}
+                  className="rounded border px-1.5 leading-5 disabled:opacity-40 hover:bg-gray-50"
+                  title="Reset zoom">reset</button>
+        </span>
+        <span className="text-gray-400">drag across the plot to zoom to a region</span>
         <span className="text-gray-300">|</span>
         {(Object.keys(TRACK_LABELS) as TrackKey[]).map(k => (
           <label key={k} className="flex items-center gap-1.5 cursor-pointer">
@@ -166,8 +223,53 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
         </div>
       )}
 
-      <div className="overflow-x-auto p-3">
-        <svg width={LABEL_W + scale.width + PADDING} height={svgH} className="select-none">
+      <div className="flex p-3">
+        {/* Fixed label column: stays put while the plot scrolls horizontally. */}
+        <svg width={LABEL_W} height={svgH} className="shrink-0 select-none bg-white">
+          {labelRows.map(row => (
+            <g key={row.key}>
+              <text x={0} y={row.y + 15} fontSize={11}
+                    className={row.bold ? 'fill-blue-700 font-semibold' : 'fill-gray-700'}>
+                {row.primary}
+              </text>
+              {row.secondary && (
+                <text x={0} y={row.y + 25} fontSize={9} className="fill-gray-400">
+                  {row.secondary}
+                </text>
+              )}
+            </g>
+          ))}
+        </svg>
+
+        <div ref={scrollRef} className="flex-1 overflow-x-auto">
+        <svg
+          width={scale.width + PADDING}
+          height={svgH}
+          className={`select-none ${drag ? 'cursor-col-resize' : 'cursor-crosshair'}`}
+          onMouseDown={e => {
+            const box = (e.currentTarget as SVGSVGElement).getBoundingClientRect()
+            const x = e.clientX - box.left
+            if (x >= 0) setDrag({ x0: x, x1: x })
+          }}
+          onMouseMove={e => {
+            if (!drag) return
+            const box = (e.currentTarget as SVGSVGElement).getBoundingClientRect()
+            setDrag({ ...drag, x1: e.clientX - box.left })
+          }}
+          onMouseUp={() => {
+            if (!drag) return
+            const span = Math.abs(drag.x1 - drag.x0)
+            const midpoint = (drag.x0 + drag.x1) / 2
+            // Remember the midpoint as a fraction of the current drawing, so it can be
+            // re-centred once the new, wider layout exists.
+            pendingCentre.current = Math.min(1, Math.max(0, midpoint / scale.width))
+            // A click rather than a drag: step in one notch instead of selecting nothing.
+            if (span < 8) setZoom(z => Math.min(40, +(z * 1.5).toFixed(3)))
+            else setZoom(z => Math.min(40, +(z * (scale.width / span)).toFixed(3)))
+            setDrag(null)
+          }}
+          onMouseLeave={() => setDrag(null)}
+        >
           {/* compressed-intron hatching, so a squeezed axis is visibly not to scale */}
           <defs>
             <pattern id="introncomp" width="6" height="6" patternTransform="rotate(45)"
@@ -182,8 +284,18 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
             {compress && ' · introns compressed'}
           </text>
 
+          {drag && Math.abs(drag.x1 - drag.x0) >= 8 && (
+            <rect
+              x={Math.min(drag.x0, drag.x1)}
+              y={headerH - 6}
+              width={Math.abs(drag.x1 - drag.x0)}
+              height={svgH - headerH}
+              fill="#3b82f6" opacity={0.15} stroke="#3b82f6" strokeWidth={1}
+            />
+          )}
+
           {compress && scale.segments.filter(s => !s.exonic).map((s, i) => (
-            <rect key={`gap${i}`} x={LABEL_W + s.x} y={headerH - 6} width={s.width}
+            <rect key={`gap${i}`} x={s.x} y={headerH - 6} width={s.width}
                   height={svgH - headerH} fill="url(#introncomp)" />
           ))}
 
@@ -198,16 +310,8 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
             const isHighlighted = highlight.has(t.base)
             return (
               <g key={`${t.base}-${t.assembly}`}>
-                <text x={0} y={rowY + 15} fontSize={11}
-                      className={isHighlighted ? 'fill-blue-700 font-semibold' : 'fill-gray-700'}>
-                  {stripMark(t.id).slice(0, 22)}
-                </text>
-                <text x={0} y={rowY + 25} fontSize={9} className="fill-gray-400">
-                  {t.assembly}{t.mane ? ` · ${maneLabel(t.mane)}` : ''}
-                  {t.strand ? ` · ${t.strand}` : ''}
-                </text>
                 {/* intron line */}
-                <line x1={LABEL_W + first} y1={rowY + 10} x2={LABEL_W + last} y2={rowY + 10}
+                <line x1={first} y1={rowY + 10} x2={last} y2={rowY + 10}
                       stroke={isHighlighted ? '#1d4ed8' : '#94a3b8'} strokeWidth={1} />
                 {exons.map(([s, e], i) => {
                   const x1 = scale.toXClamped(s), x2 = scale.toXClamped(e)
@@ -218,7 +322,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
                   return (
                     <rect
                       key={i}
-                      x={LABEL_W + Math.min(x1, x2)}
+                      x={Math.min(x1, x2)}
                       y={rowY + 10 - h / 2}
                       width={Math.max(Math.abs(x2 - x1), 2)}
                       height={h}
@@ -243,10 +347,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
             y += ROW_H + TRACK_GAP
             return (
               <g key={key}>
-                <text x={0} y={rowY + 14} fontSize={11} className="fill-gray-600">
-                  {TRACK_LABELS[key]}
-                </text>
-                <line x1={LABEL_W} y1={rowY + 10} x2={LABEL_W + scale.width} y2={rowY + 10}
+                <line x1={0} y1={rowY + 10} x2={scale.width} y2={rowY + 10}
                       stroke="#e5e7eb" strokeWidth={1} />
 
                 {key === 'baitset' && shard.baitset.map(([s, e], i) => {
@@ -254,11 +355,11 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
                   const x2 = scale.toXClamped(Math.min(e, locus.end))
                   if (e < locus.start || s > locus.end) return null
                   return (
-                    <rect key={i} x={LABEL_W + Math.min(x1, x2)} y={rowY + 4}
+                    <rect key={i} x={Math.min(x1, x2)} y={rowY + 4}
                           width={Math.max(Math.abs(x2 - x1), 1)} height={12}
                           fill="#14b8a6" opacity={0.65}
                           onMouseEnter={ev => showTip(ev, [
-                            'Baitset probe region (±100 bp capture allowance)',
+                            'Baitset probe region (as recorded, overlaps merged)',
                             `chr${chrom}:${s.toLocaleString()}–${e.toLocaleString()}`,
                           ])}
                           onMouseLeave={() => setTip(null)} />
@@ -266,7 +367,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
                 })}
 
                 {key === 'oncokb' && oncokbDots.map(({ g, v, host }, i) => (
-                  <circle key={i} cx={LABEL_W + scale.toXClamped(g)} cy={rowY + 10} r={4}
+                  <circle key={i} cx={scale.toXClamped(g)} cy={rowY + 10} r={4}
                           fill={v.oncogenicity?.toLowerCase().includes('oncogenic') ? '#b91c1c' : '#f59e0b'}
                           stroke="#fff" strokeWidth={0.8}
                           onMouseEnter={ev => showTip(ev, [
@@ -282,7 +383,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
                 ))}
 
                 {key === 'hotspots' && hotspotDots.map(({ g, h, host }, i) => (
-                  <rect key={i} x={LABEL_W + scale.toXClamped(g) - 3} y={rowY + 6}
+                  <rect key={i} x={scale.toXClamped(g) - 3} y={rowY + 6}
                         width={6} height={9} fill="#7c3aed" stroke="#fff" strokeWidth={0.6}
                         onMouseEnter={ev => showTip(ev, [
                           `Cancer hotspot · ${h.residue}`,
@@ -297,7 +398,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
                 {key === 'clinvar' && clinvarDots.map(({ g, i, cls }) => {
                   const cv = shard.annotations.clinvar
                   return (
-                    <circle key={i} cx={LABEL_W + scale.toXClamped(g)} cy={rowY + 10} r={3}
+                    <circle key={i} cx={scale.toXClamped(g)} cy={rowY + 10} r={3}
                             fill={CLINVAR_COLORS[cls]} opacity={0.85}
                             onMouseEnter={ev => showTip(ev, [
                               `ClinVar ${CLINVAR_LABELS[cls]}`,
@@ -315,7 +416,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
                   const x = scale.toXClamped(v.start)
                   return (
                     <polygon key={i}
-                             points={`${LABEL_W + x},${rowY + 4} ${LABEL_W + x - 4},${rowY + 15} ${LABEL_W + x + 4},${rowY + 15}`}
+                             points={`${x},${rowY + 4} ${x - 4},${rowY + 15} ${x + 4},${rowY + 15}`}
                              fill="#0891b2" stroke="#fff" strokeWidth={0.6}
                              onMouseEnter={ev => showTip(ev, [
                                `Germline intronic${v.deep_intronic ? ' (deep)' : ''}`,
@@ -332,6 +433,7 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
             )
           })}
         </svg>
+        </div>
       </div>
 
       {unplaceable.length > 0 && (

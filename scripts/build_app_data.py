@@ -39,6 +39,7 @@ from difflib import SequenceMatcher
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib_liftover import LiftOver  # noqa: E402
+from lib_ids import load_protein_index, load_refseq_protein_index  # noqa: E402
 
 csv.field_size_limit(10_000_000)
 
@@ -54,6 +55,8 @@ UNIVERSE = os.path.join(OUT_DIR, "gene_universe.tsv")
 AUDIT = os.path.join(OUT_DIR, "canonical_pick_audit_grch38.tsv")
 ONCOKB_PRESERVATION = os.path.join(OUT_DIR, "oncokb_preservation_grch38.tsv")
 RETIRED = os.path.join(OUT_DIR, "retired_transcripts.tsv")
+ONCOKB_VARIANT_DETAIL = os.path.join(OUT_DIR,
+                                     "oncokb_preservation_variants_grch38.tsv")
 ONCOKB_GENES = os.path.join(FILES, "annotations", "oncokb", "output",
                             "oncokb_genes_merged.tsv")
 ONCOKB_VARIANTS = os.path.join(FILES, "annotations", "oncokb", "output",
@@ -63,19 +66,19 @@ GERMLINE = os.path.join(FILES, "annotations", "germline_intronic_variants", "out
 GTEX = os.path.join(FILES, "annotations", "gtex",
                     "gtex_transcript_expression_grch38.tsv")
 BAITSET = os.path.join(FILES, "input", "xgen-exome-hyb-panel-v2-probes-hg38.bed")
-# Must match build_annotation_overlays.PROBE_PADDING; see that module for why 50.
-PROBE_PADDING = 50
+# The gene page draws probe footprints as recorded, with no capture-reach allowance.
+# Overlapping and touching probes are merged so the track shows contiguous blocks rather
+# than 415k separate rectangles, but no interval is widened.
+PROBE_PADDING = 0
 
 # key, label, assembly, source file kind. Order is the dropdown order.
 LISTS = [
     ("mskcc_isoform_grch38", "MSKCC isoform (GRCh38)", "GRCh38"),
     ("lv7_dmp_isoform", "lv7 DMP isoform (clinical)", "GRCh37"),
-    ("mane_select", "MANE Select", "GRCh38"),
-    ("mane_plus_clinical", "MANE Plus Clinical", "GRCh38"),
+    ("mane", "MANE", "GRCh38"),
     ("mskcc_isoform_grch37", "MSKCC isoform (GRCh37)", "GRCh37"),
     ("genome_nexus_grch38", "Genome Nexus (GRCh38)", "GRCh38"),
     ("genome_nexus_grch37", "Genome Nexus (GRCh37)", "GRCh37"),
-    ("clinical_refseq", "Clinical RefSeq", "GRCh37"),
     ("access_heme", "ACCESS Heme", "GRCh37"),
     ("access_heme_v1_variants", "ACCESS Heme v1 variants", "GRCh37"),
     ("access_heme_v2_variants", "ACCESS Heme v2 variants", "GRCh37"),
@@ -85,9 +88,12 @@ LISTS = [
     ("forte_h19", "FORTE (GRCh37)", "GRCh37"),
     ("forte_h38", "FORTE (GRCh38)", "GRCh38"),
 ]
-# panel column -> (list key, which slot)
+# panel column -> (list key, which slot).
+# clinical_refseq is deliberately absent: it is a strict superset of lv7_dmp_isoform that
+# agrees with it on 509 of their 513 shared genes, and the 4 disagreements are an artefact
+# of combine_genes.R copying an Ensembl override into a RefSeq-named column. It is still
+# read below as the reference frame for annotation positions, just not offered as a list.
 PANEL_COLUMNS = {
-    "clinical_refseq": ("clinical_refseq", "refseq"),
     "lv7_dmp_isoform_ensembl": ("lv7_dmp_isoform", "ensembl"),
     "lv7_dmp_isoform_refseq": ("lv7_dmp_isoform", "refseq"),
     "access_heme_refseq": ("access_heme", "refseq"),
@@ -105,6 +111,17 @@ PANEL_COLUMNS = {
 
 PROTEIN_RE = re.compile(r"^[A-Z*]?(\d+)")
 
+# Transcripts that identify a particular reading frame of a split gene. CDKN2A is carried
+# as two genes throughout, so a list naming only "CDKN2A" has to be resolved to whichever
+# frame its transcript belongs to -- and a list carrying both transcripts contributes a
+# pick to each gene rather than silently dropping one.
+SPLIT_FRAME_BY_TRANSCRIPT = {
+    "ENST00000579755": "CDKN2Ap14ARF",
+    "NM_058195": "CDKN2Ap14ARF",
+    "ENST00000304494": "CDKN2Ap16INK4A",
+    "NM_000077": "CDKN2Ap16INK4A",
+}
+
 # Retired / mis-assembled transcript ids come from scripts/find_retired_transcripts.py,
 # which scans every list rather than relying on a hand-kept set.
 
@@ -120,14 +137,8 @@ def read_tsv(path, required=True):
 
 
 def load_proteins(name, id_col):
-    path = os.path.join(OUT_DIR, name)
-    seqs = {}
-    if not os.path.exists(path):
-        return seqs
-    with open(path, encoding="utf-8") as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
-            seqs[row[id_col].split(".")[0]] = row["protein_sequence"] or ""
-    return seqs
+    """Version-aware: see lib_ids.ProteinIndex for why the version must not be dropped."""
+    return load_protein_index(os.path.join(OUT_DIR, name), id_col)
 
 
 def diff_count(a, b):
@@ -138,6 +149,123 @@ def diff_count(a, b):
     matched = sum(bl.size for bl
                   in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
     return max(len(a), len(b)) - matched
+
+
+def anchor_positions(items, assembly, gene_sequences, proteins):
+    """[(position, anchor_sequence)] for annotations that can be placed at all.
+
+    Each annotation is anchored on the transcript it was curated against, not on one
+    blanket reference. CIC is the case that forces this: its 9 cancer hotspots are curated
+    on ENST00000681038 (2517 aa), so measuring them against the 1608 aa clinical protein
+    put R2421 and R2424 past its end and reported them as lost, when in truth they are
+    native to the transcript they were curated on.
+
+    When the declared transcript does not carry the named residue, any sequence of the gene
+    that does is used instead -- the same fallback the OncoKB preservation check applies.
+    """
+    anchored = []
+    for item in items:
+        position, residue = item.get("position"), (item.get("ref_aa") or "")
+        if not position:
+            continue
+        declared_map = item.get("declared") or {}
+        if assembly == "ANY":
+            declared_ids = [v for v in declared_map.values() if v]
+            builds = ("GRCh38", "GRCh37")
+        else:
+            declared_ids = [declared_map.get(assembly, "")]
+            builds = (assembly,)
+        candidates = []
+        for declared in declared_ids:
+            if not declared:
+                continue
+            kind = "ensembl" if declared.startswith("ENST") else "refseq"
+            for build in builds:
+                seq = proteins[(build, kind)].get(declared, "")
+                if seq:
+                    candidates.append(seq)
+                    break
+        candidates.extend(gene_sequences)
+        # 'X' marks a truncating or splice hotspot rather than a named residue, so there
+        # is nothing to validate against; any sequence long enough can host it.
+        wildcard = not residue or residue[0] in ("X", "*")
+        # A stop-codon hotspot sits one past the last residue: PPP4R2's *418 on a 417 aa
+        # protein. Protein sequences exclude the stop, so requiring position <= length
+        # left it with no host at all and it was counted as lost on the very transcript it
+        # was curated for. It is hosted by a protein of exactly position-1 residues.
+        stop_codon = residue.startswith("*") or item.get("is_stop", False)
+        hosts = next((seq for seq in candidates
+                      if (position == len(seq) + 1 if stop_codon
+                          else position <= len(seq))
+                      and (wildcard or position > len(seq)
+                           or seq[position - 1] == residue[0])), "")
+        anchored.append((position, hosts))   # "" when nothing can host it
+    return anchored
+
+
+def mapped_position(anchor, candidate, position, cache):
+    """Where `position` on the anchor lands on the candidate; None if nowhere."""
+    if not anchor or not candidate or not position:
+        return None
+    if anchor == candidate:
+        return position
+    # A stop codon sits at length+1 in both, so it maps to the candidate's own stop.
+    if position == len(anchor) + 1:
+        return len(candidate) + 1
+    key = (id(anchor), id(candidate))
+    mapping = cache.get(key)
+    if mapping is None:
+        mapping = {}
+        for bl in SequenceMatcher(None, anchor, candidate,
+                                  autojunk=False).get_matching_blocks():
+            for k in range(bl.size):
+                mapping[bl.a + k + 1] = bl.b + k + 1
+        cache[key] = mapping
+    return mapping.get(position)
+
+
+def position_outcome(anchored, candidate, cache):
+    """{preserved, shifted, lost} for annotations anchored on their own transcript."""
+    total = len(anchored)
+    if not total or not candidate:
+        return {"preserved": 0, "shifted": 0, "lost": 0, "total": total}
+    preserved = shifted = lost = 0
+    for position, anchor in anchored:
+        if not anchor:
+            lost += 1
+            continue
+        if anchor == candidate:
+            preserved += 1
+            continue
+        if position == len(anchor) + 1:
+            # stop-codon hotspot: preserved only when the candidate ends at the same codon
+            if len(candidate) == len(anchor):
+                preserved += 1
+            else:
+                shifted += 1
+            continue
+        key = (id(anchor), id(candidate))
+        mapping = cache.get(key)
+        if mapping is None:
+            mapping = {}
+            for bl in SequenceMatcher(None, anchor, candidate,
+                                      autojunk=False).get_matching_blocks():
+                for k in range(bl.size):
+                    mapping[bl.a + k + 1] = bl.b + k + 1
+            cache[key] = mapping
+        target = mapping.get(position)
+        if target is None:
+            lost += 1
+        elif target == position:
+            preserved += 1
+        else:
+            shifted += 1
+    return {"preserved": preserved, "shifted": shifted, "lost": lost, "total": total}
+
+
+def record_key(versioned_id, assembly, slot):
+    """Exact id + assembly + id type. Never the bare accession: see lib_ids.ProteinIndex."""
+    return f"{versioned_id}|{assembly}|{slot}"
 
 
 def strip_mark(value):
@@ -174,71 +302,106 @@ def baits_in(baits, chrom, start, end):
 
 
 def genome_nexus_picks(universe_genes):
-    """gene -> versioned mskcc canonical transcript, per assembly."""
+    """gene -> versioned mskcc canonical transcript, per assembly.
+
+    Genome Nexus keeps one row per HGNC symbol, so a split gene appears once. Its
+    mskcc_canonical_transcript_additional column holds the other frame's transcript --
+    CDKN2A's row carries ENST00000579755 (p14ARF) as the canonical and ENST00000304494
+    (p16INK4A) as additional. Both are emitted, each against its own gene, so p16INK4A is
+    not left without a Genome Nexus transcript.
+    """
     picks = {}
     for assembly, name in (("GRCh37",
                             "genome_nexus_canonical_transcripts_per_hgnc_grch37.txt"),
                            ("GRCh38",
                             "genome_nexus_canonical_transcripts_per_hgnc_grch38.txt")):
-        found = {}
+        found, extra = {}, 0
         for row in read_tsv(os.path.join(HARM, "isoform", name), required=False):
             gene = row.get("current_gene_symbol")
             if gene not in universe_genes:
                 continue
-            base = (row.get("mskcc_canonical_transcript") or "").strip()
-            if not base:
-                continue
-            version = (row.get("mskcc_canonical_transcript_version") or "").strip()
-            found[gene] = f"{base}.{version}" if version else base
+            for base_col, version_col in (
+                    ("mskcc_canonical_transcript",
+                     "mskcc_canonical_transcript_version"),
+                    ("mskcc_canonical_transcript_additional",
+                     "mskcc_canonical_transcript_additional_version")):
+                base = (row.get(base_col) or "").strip()
+                if not base:
+                    continue
+                version = (row.get(version_col) or "").strip()
+                versioned = f"{base}.{version}" if version else base
+                # An additional transcript belongs to whichever frame it encodes.
+                target = SPLIT_FRAME_BY_TRANSCRIPT.get(base, gene)
+                if target not in universe_genes:
+                    continue
+                if target not in found:
+                    found[target] = versioned
+                    if target != gene:
+                        extra += 1
         picks[assembly] = found
-        print(f"  genome nexus {assembly}: {len(found)} picks in universe")
+        print(f"  genome nexus {assembly}: {len(found)} picks in universe"
+              + (f" ({extra} from an additional-transcript column)" if extra else ""))
     return picks
+
+
+def prefer_plus_clinical(gene, select, plus, prefs):
+    """Whether MANE Plus Clinical beats MANE Select for this gene, and why.
+
+    Taken only on evidence, not preference: Plus Clinical wins when it keeps an OncoKB
+    variant or cancer hotspot that Select loses or moves, or when it alone matches the
+    clinical GRCh37 protein. That is the pattern behind every gene where the curators
+    chose it -- CDKN2A p14ARF, MITF, SMARCA4 and TCF3.
+    """
+    entry = prefs.get(gene)
+    if not entry:
+        return False, ""
+    s_base = select["ensembl"].split(".")[0]
+    p_base = plus["ensembl"].split(".")[0]
+    s_lost, s_moved, s_same = entry.get(s_base, (0, 0, False))
+    p_lost, p_moved, p_same = entry.get(p_base, (0, 0, False))
+    if p_lost < s_lost:
+        return True, (f"MANE Select loses {s_lost - p_lost} annotated position(s) that "
+                      f"MANE Plus Clinical keeps")
+    if p_lost == s_lost and p_moved < s_moved:
+        return True, (f"MANE Select shifts {s_moved - p_moved} more annotated position(s) "
+                      f"than MANE Plus Clinical")
+    if p_same and not s_same:
+        return True, "only MANE Plus Clinical matches the clinical GRCh37 protein"
+    return False, ""
 
 
 def build_warnings(gene, transcripts, preservation, note, retired):
     """Cautions a reader should see before trusting a comparison for this gene."""
     out = []
 
-    if preservation and preservation.get("clean") == "FALSE":
-        shifted = int(preservation.get("shifted") or 0)
-        lost = int(preservation.get("lost") or 0)
-        mismatch = int(preservation.get("mismatch") or 0)
-        bits = []
-        if lost:
-            bits.append(f"{lost} lost entirely")
-        if shifted:
-            bits.append(f"{shifted} renumbered")
-        if mismatch:
-            bits.append(f"{mismatch} landing on a different residue")
+    # NOTE: no "OncoKB positions shift" warning is emitted here. That comparison is
+    # OncoKB's declared transcript against the MSKCC GRCh38 canonical, which is fixed and
+    # has nothing to do with the two lists a user selected — it fired even when both
+    # lists chose the same transcript (AR, CIC). Whether a switch moves anything is
+    # derived in the UI from each transcript's own position profile.
+    if preservation and int(preservation.get("unlocatable") or 0):
         out.append({
-            "level": "high" if (lost or not note) else "medium",
-            "code": "oncokb_renumbering",
-            "text": (f"OncoKB curates this gene on a different transcript than the one "
-                     f"chosen here, so {', '.join(bits)}. Any report written against "
-                     f"OncoKB's numbering has to be translated before it matches this "
-                     f"transcript. "
-                     + ("The curator recorded a note for this gene in "
-                        "isoform_overrides_at_mskcc_grch38, so the renumbering was "
-                        "considered when the transcript was chosen."
-                        if note else
-                        "The note column for this gene in "
-                        "isoform_overrides_at_mskcc_grch38 is empty, so there is no "
-                        "record that a curator weighed this renumbering when choosing "
-                        "the transcript — worth confirming it was intended.")),
+            "level": "medium",
+            "code": "oncokb_unlocatable",
+            "text": (f"{preservation['unlocatable']} OncoKB variant(s) for this gene sit "
+                     f"at a position that no transcript of the gene carries, so they "
+                     f"cannot be placed on any of them. This is a property of OncoKB's "
+                     f"annotation, not of the transcripts compared here."),
         })
-        if preservation.get("frame_note"):
-            out.append({
-                "level": "medium",
-                "code": "oncokb_frame_disagreement",
-                "text": (f"OncoKB's own Ensembl and RefSeq transcripts for this gene "
-                         f"disagree about where its variants sit. {preservation['frame_note']}."),
-            })
+    if preservation and preservation.get("frame_note"):
+        out.append({
+            "level": "low",
+            "code": "oncokb_frame_disagreement",
+            "text": preservation["frame_note"]
+                    + ". This describes OncoKB's own annotation, not the comparison here.",
+        })
 
     for t in transcripts:
         entries = retired.get((t["base"], t["assembly"]), [])
         for entry in entries:
             if entry["status"] == "wrong_assembly":
                 out.append({
+                    "transcript": t["id"],
                     "level": "medium",
                     "code": "wrong_assembly_transcript",
                     "text": (f"{t['base']} is recorded against {t['assembly']} but only "
@@ -247,18 +410,25 @@ def build_warnings(gene, transcripts, preservation, note, retired):
                 })
             else:
                 out.append({
+                    "transcript": t["id"],
                     "level": "high",
                     "code": "retired_transcript",
-                    "text": (f"{t['base']} has been withdrawn and is in neither "
-                             f"assembly's current annotation"
-                             + (f". Suggested replacement: {entry['successor']} "
-                                f"— chosen by rule \"{entry['successor_rule']}\"."
+                    "text": (f"{t['base']} no longer exists in either assembly's "
+                             f"annotation — it has been withdrawn by RefSeq/Ensembl"
+                             + (f". The closest current transcript for this gene is "
+                                f"{entry['successor']}"
+                                + (", which encodes the same protein, so nothing moves."
+                                   if entry["successor_rule"].startswith("1 ")
+                                   else ", but it encodes a different protein, so "
+                                        "positions recorded against the old id may not "
+                                        "carry over.")
                                 if entry["successor"] else
-                                ", and no surviving transcript was found for this gene.")
-                             + f" Referenced by: {entry['referenced_by']}."),
+                                ", and this gene has no surviving transcript at all.")
+                             + f" Still referenced by: {entry['referenced_by']}."),
                 })
         if "." not in t["id"].rstrip("*!") and not entries:
             out.append({
+                "transcript": t["id"],
                 "level": "high",
                 "code": "retired_transcript",
                 "text": (f"{t['base']} carries no version because it is absent from "
@@ -275,21 +445,15 @@ def build_warnings(gene, transcripts, preservation, note, retired):
             })
         if t["assembly"] == "GRCh37" and t.get("lift_ok") is False:
             out.append({
+                "transcript": t["id"],
                 "level": "medium",
                 "code": "lift_failed",
                 "text": (f"{t['base']} could not be lifted from GRCh37 to GRCh38, so it is "
                          f"not drawn on the shared genomic axis."),
             })
-        frac = t.get("baitset_fraction")
-        if t["assembly"] == "GRCh38" and frac not in ("", None) and float(frac) < 0.99:
-            out.append({
-                "level": "medium",
-                "code": "baitset_gap",
-                "text": (f"Baitset covers only {float(frac) * 100:.1f}% of "
-                         f"{t['base']}'s coding bases "
-                         f"({t.get('baitset_exons_uncovered') or '?'} exon(s) incomplete)."),
-            })
-
+        # Baitset gaps are deliberately NOT warned on. Partial probe coverage of an
+        # exon is treated as covered, because capture pulls in fragments past each probe.
+        # See docs/TO_VERIFY.md -- this needs checking against real coverage data.
     order = {"high": 0, "medium": 1, "low": 2}
     out.sort(key=lambda w: order[w["level"]])
     return out
@@ -309,6 +473,14 @@ def main():
     panel = {r["current_gene_symbol"]: r for r in read_tsv(PANEL)}
     audit = {r["gene"]: r for r in read_tsv(AUDIT, required=False)}
     preservation = {r["gene"]: r for r in read_tsv(ONCOKB_PRESERVATION, required=False)}
+    shifts = defaultdict(list)
+    for r in read_tsv(ONCOKB_VARIANT_DETAIL, required=False):
+        shifts[r["gene"]].append({
+            "change": r["protein_change"],
+            "from": r["oncokb_position"], "to": r["position_in_pick"],
+            "outcome": r["outcome"], "oncogenicity": r["oncogenicity"],
+            "level": r["level"], "explanation": r["explanation"],
+        })
     retired = defaultdict(list)
     for r in read_tsv(RETIRED, required=False):
         retired[(r["retired_id"], r["assembly"])].append(r)
@@ -330,12 +502,22 @@ def main():
 
     mane = defaultdict(dict)
     mane_status = {}
+    # Accession-level, used only to say "same accession, different version" -- never to
+    # claim a transcript is MANE.
+    mane_accessions = {}
+    mane_prefs = {}
     for row in read_tsv(os.path.join(HARM, "isoform", "MANE.GRCh38.v1.2.summary.txt")):
         gene = row["current_gene_symbol"]
         key = "mane_select" if row["MANE_status"] == "MANE Select" else "mane_plus_clinical"
         mane[gene][key] = {"ensembl": row["Ensembl_nuc"], "refseq": row["RefSeq_nuc"]}
-        mane_status[row["Ensembl_nuc"].split(".")[0]] = key
-        mane_status[row["RefSeq_nuc"].split(".")[0]] = key
+        # MANE is defined on GRCh38 at one specific version. Matching on the bare
+        # accession tagged 1,244 transcripts as MANE that are not -- almost all of them
+        # GRCh37 transcripts sharing an accession with a GRCh38 MANE transcript, which can
+        # encode a different protein. Exact versioned ids only.
+        mane_status[row["Ensembl_nuc"]] = key
+        mane_status[row["RefSeq_nuc"]] = key
+        mane_accessions[row["Ensembl_nuc"].split(".")[0]] = key
+        mane_accessions[row["RefSeq_nuc"].split(".")[0]] = key
 
     models = defaultdict(dict)
     for assembly in ("GRCh37", "GRCh38"):
@@ -354,11 +536,47 @@ def main():
                                              "ensembl_transcript_id"),
         ("GRCh38", "ensembl"): load_proteins("ensembl_transcripts_grch38.tsv",
                                              "ensembl_transcript_id"),
-        ("GRCh37", "refseq"): load_proteins("refseq_transcripts_grch37.tsv",
-                                            "refseq_transcript_id"),
-        ("GRCh38", "refseq"): load_proteins("refseq_transcripts_grch38.tsv",
-                                            "refseq_transcript_id"),
+        # RefSeq indexes are backfilled from the other assembly: an accession.version
+        # encodes the same protein either way, and 23 of 27 "missing" versions live there.
+        ("GRCh37", "refseq"): load_refseq_protein_index(OUT_DIR, "GRCh37"),
+        ("GRCh38", "refseq"): load_refseq_protein_index(OUT_DIR, "GRCh38"),
     }
+
+    # Evidence for the MANE Select vs Plus Clinical decision: for each gene carrying both,
+    # how each one treats the positions OncoKB and cancer hotspots curated on the clinical
+    # GRCh37 protein.
+    annotated = defaultdict(set)
+    for row in read_tsv(ONCOKB_VARIANTS, required=False):
+        m = PROTEIN_RE.match((row.get("Protein Change") or "").strip())
+        if m:
+            annotated[row["current_gene_symbol"]].add(int(m.group(1)))
+    for row in read_tsv(os.path.join(HARM, "annotations", "cancer_hotspots",
+                                     "hotspots_v2_v3_and_3d_grch38.txt"), required=False):
+        pos = (row.get("amino_acid_position") or "").strip()
+        if pos.isdigit():
+            annotated[row["current_gene_symbol"]].add(int(pos))
+    for gene, entry in mane.items():
+        if "mane_select" not in entry or "mane_plus_clinical" not in entry:
+            continue
+        clinical_id = (panel.get(gene, {}).get("clinical_refseq") or "").rstrip("*!")
+        clinical = proteins[("GRCh37", "refseq")].get(clinical_id, "")
+        positions = annotated.get(gene, set())
+        stats = {}
+        for key in ("mane_select", "mane_plus_clinical"):
+            base = entry[key]["ensembl"].split(".")[0]
+            seq = proteins[("GRCh38", "ensembl")].get(entry[key]["ensembl"], "")
+            lost = moved = 0
+            if clinical and seq and positions and clinical != seq:
+                mapping = {}
+                for bl in SequenceMatcher(None, clinical, seq,
+                                          autojunk=False).get_matching_blocks():
+                    for k in range(bl.size):
+                        mapping[bl.a + k + 1] = bl.b + k + 1
+                lost = sum(1 for p in positions if p not in mapping)
+                moved = sum(1 for p in positions
+                            if mapping.get(p) not in (None, p))
+            stats[base] = (lost, moved, bool(clinical) and seq == clinical)
+        mane_prefs[gene] = stats
 
     roles = {}
     for row in read_tsv(ONCOKB_GENES, required=False):
@@ -384,16 +602,26 @@ def main():
             "grch38_isoform": row.get("GRCh38 Isoform", ""),
         })
 
-    hotspots_by_gene = defaultdict(list)
+    # Kept per assembly rather than merged. The two files describe the same hotspots but
+    # in different frames -- CIC's X151 on GRCh37 is X1060 on GRCh38 -- so there is no
+    # stable key to merge on, and merging on (residue, position) simply double counted.
+    # A GRCh37 transcript is judged against the GRCh37 curation and a GRCh38 one against
+    # GRCh38, which is the point: a shift across builds is an artefact, not a finding.
+    hotspots_by_assembly = {"GRCh37": defaultdict(list), "GRCh38": defaultdict(list)}
     for assembly in ("GRCh37", "GRCh38"):
         name = f"hotspots_v2_v3_and_3d_{assembly.lower()}.txt"
         for row in read_tsv(os.path.join(HARM, "annotations", "cancer_hotspots", name),
                             required=False):
             gene = row["current_gene_symbol"]
-            if gene not in wanted or assembly != "GRCh38":
+            if gene not in wanted:
                 continue
             pos = (row.get("amino_acid_position") or "").strip()
-            hotspots_by_gene[gene].append({
+            declared = (row.get("transcript_id") or "").strip()
+            version = (row.get("transcript_id_version") or "").strip()
+            hotspots_by_assembly[assembly][gene].append({
+                "assembly": assembly,
+                "declared": {assembly: (f"{declared}.{version}" if declared and version
+                                        else declared)},
                 "residue": row.get("residue", ""),
                 "position": int(pos) if pos.isdigit() else None,
                 "ref_aa": row.get("reference_amino_acid", ""),
@@ -401,7 +629,7 @@ def main():
                 "type": row.get("type", ""),
                 "class": row.get("class", ""),
                 "total_count": row.get("total_count", ""),
-                "transcript_id": row.get("transcript_id", ""),
+                "transcript_id": declared,
             })
 
     germline_by_gene = defaultdict(list)
@@ -467,9 +695,24 @@ def main():
         for assembly, key in (("GRCh37", "mskcc_isoform_grch37"),
                               ("GRCh38", "mskcc_isoform_grch38")):
             picks[key].update(mskcc[assembly].get(gene, {}))
-        for key in ("mane_select", "mane_plus_clinical"):
-            if key in mane.get(gene, {}):
-                picks[key].update(mane[gene][key])
+        # MANE is one list. Select is the default; Plus Clinical is taken only when it
+        # demonstrably keeps something Select would lose or move, which is the situation
+        # MANE Plus Clinical exists for.
+        mane_entry = mane.get(gene, {})
+        mane_choice, mane_reason = "", ""
+        if mane_entry:
+            select = mane_entry.get("mane_select")
+            plus = mane_entry.get("mane_plus_clinical")
+            chosen, mane_choice = select, "select"
+            if plus and select:
+                better, reason = prefer_plus_clinical(gene, select, plus, mane_prefs)
+                if better:
+                    chosen, mane_choice, mane_reason = plus, "plus_clinical", reason
+            elif plus and not select:
+                chosen, mane_choice = plus, "plus_clinical"
+                mane_reason = "no MANE Select exists for this gene"
+            if chosen:
+                picks["mane"].update(chosen)
         for assembly, key in (("GRCh37", "genome_nexus_grch37"),
                               ("GRCh38", "genome_nexus_grch38")):
             value = gn[assembly].get(gene)
@@ -483,23 +726,41 @@ def main():
                 raw = picks[key][slot]
                 if not raw:
                     continue
-                base = strip_mark(raw).split(".")[0]
-                wanted_tx.setdefault((base, assembly, slot), set()).add(key)
+                # Keyed by the EXACT versioned id: NM_002468.4 (309 aa) and NM_002468.5
+                # (296 aa) are different proteins and must never share a record. The id
+                # type decides which table is consulted, so an Ensembl id recorded in a
+                # RefSeq-named column still resolves against Ensembl.
+                exact = strip_mark(raw)
+                tx_entry = wanted_tx.setdefault((exact, assembly), {"lists": set()})
+                tx_entry["lists"].add(key)
 
-        transcripts, seq_by_id = [], {}
-        for (base, assembly, slot), keys in sorted(wanted_tx.items()):
+        transcripts, seq_by_id, version_misses = [], {}, []
+        for (referenced, assembly), tx_entry in sorted(wanted_tx.items()):
+            keys = tx_entry["lists"]
+            base = referenced.split(".")[0]
+            slot = "ensembl" if base.startswith("ENST") else "refseq"
             model = models[assembly].get(base, {})
             summary = summaries[assembly].get(base, {})
-            sequence = proteins[(assembly, slot)].get(base, "")
-            seq_by_id[base] = sequence
+            # Look the sequence up by the exact id a list named, not by the accession:
+            # NM_002468.4 and NM_002468.5 are different proteins.
+            index = proteins[(assembly, slot)]
+            sequence = index.get(referenced, "")
+            # Only a list that named a SPECIFIC version can mismatch. A bare accession
+            # was completed by the version resolver and already carries its own mark.
+            if ("." in referenced and not index.has_exact(referenced)
+                    and index.versions_of(base)):
+                available = sorted(index.versions_of(base))
+                version_misses.append((referenced, assembly, available[-1], available))
+            seq_by_id[record_key(referenced, assembly, slot)] = sequence
             exon_starts = [int(x) for x in (model.get("exon_starts") or "").split(",") if x]
             exon_ends = [int(x) for x in (model.get("exon_ends") or "").split(",") if x]
             record = {
                 "base": base,
-                "id": next(iter(sorted(strip_mark(picks[k][slot])
-                                       for k in keys if picks[k][slot])), base),
+                "id": referenced,
                 "assembly": assembly, "type": slot, "lists": sorted(keys),
-                "mane": mane_status.get(base),
+                "mane": mane_status.get(referenced),
+                "mane_other_version": (mane_accessions.get(base)
+                                       if not mane_status.get(referenced) else None),
                 "chrom": model.get("chromosome", ""), "strand": model.get("strand", ""),
                 "tx_start": int(model["tx_start"]) if model.get("tx_start") else None,
                 "tx_end": int(model["tx_end"]) if model.get("tx_end") else None,
@@ -517,8 +778,12 @@ def main():
                 "baitset_fraction": summary.get("baitset_padded_covered_fraction", ""),
                 "baitset_exons_uncovered":
                     summary.get("baitset_padded_exons_not_fully_covered", ""),
+                "baitset_exons_untargeted": summary.get("baitset_exons_untargeted", ""),
+                "baitset_large_exons_partial":
+                    summary.get("baitset_large_exons_partial", ""),
                 "clinvar_path_lp_coding": summary.get("clinvar_path_lp_coding", ""),
                 "modelled": bool(exon_starts),
+                "protein": sequence,
             }
             # GRCh37 exons lifted onto the GRCh38 axis so one plot can show both.
             if assembly == "GRCh37" and exon_starts:
@@ -544,18 +809,122 @@ def main():
                     lift_failures += 1
             transcripts.append(record)
 
+        # ---- GTEx ranking within the gene ----
+        # Ranked against EVERY transcript GTEx reports for the gene, not just the ones an
+        # isoform list happens to name. Ranking within the shard made PBRM1's
+        # ENST00000394830 "highest" at 0.0108 TPM, when GTEx has 20 PBRM1 transcripts and
+        # the top one is 6.72 TPM.
+        all_expressed = sorted(gtex.get(gene, {}).items(), key=lambda kv: -kv[1]["mean"])
+        rank_of = {base: i + 1 for i, (base, _) in enumerate(all_expressed)}
+        for t in transcripts:
+            if t.get("gtex"):
+                t["gtex"]["rank"] = rank_of.get(t["base"])
+                t["gtex"]["gene_transcripts_in_gtex"] = len(all_expressed)
+                t["gtex"]["gene_top_mean"] = (all_expressed[0][1]["mean"]
+                                              if all_expressed else None)
+            elif all_expressed:
+                # GTEx quantifies against GENCODE v39, so an accession minted after that
+                # release has no entry however well expressed the gene is -- PBRM1's
+                # ENST00000707071 is a clear case. Saying only "not in GTEx" reads like a
+                # gap in the gene's data, so the gene's context is attached instead.
+                own = t.get("protein") or ""
+                nearest = None
+                if own:
+                    scored = []
+                    for other_base, gtex_row in all_expressed:
+                        other = proteins[("GRCh38", "ensembl")].get(other_base, "")
+                        if other:
+                            scored.append((abs(len(other) - len(own)), other_base,
+                                           gtex_row["mean"], len(other)))
+                    if scored:
+                        scored.sort()
+                        delta, other_base, mean, length = scored[0]
+                        nearest = {"base": other_base, "aa": length, "aa_delta": delta,
+                                   "mean": mean, "rank": rank_of.get(other_base)}
+                t["gtex_absent"] = {
+                    "gene_transcripts_in_gtex": len(all_expressed),
+                    "gene_top_mean": all_expressed[0][1]["mean"],
+                    "nearest": nearest,
+                    "reason": ("this accession is not in GENCODE v39, the annotation GTEx "
+                               "v10 quantifies against"),
+                }
+
+        # ---- how each transcript treats the annotated positions ----
+        # Measured against the clinical GRCh37 protein where there is one, because that is
+        # the frame OncoKB and cancer hotspots were curated in. Reported per transcript so
+        # any two lists can be compared without recomputing.
+        gene_sequences = [seq for seq in (
+            seq_by_id.get(record_key(strip_mark(t["id"]), t["assembly"], t["type"]), "")
+            for t in transcripts) if seq]
+        onco_items = [{"position": v["position"],
+                       "ref_aa": (v["protein_change"] or "")[:1],
+                       "declared": {"GRCh38": v["grch38_isoform"],
+                                    "GRCh37": v["grch37_isoform"]}}
+                      for v in oncokb_by_gene.get(gene, [])]
+        # One canonical hotspot set per gene. The two files describe the same hotspots in
+        # different frames -- 679 of 682 genes have identical counts -- so taking both
+        # would double count. GRCh38 is preferred; GRCh37 is used where it is all there is.
+        canonical_hotspots = (hotspots_by_assembly["GRCh38"].get(gene)
+                              or hotspots_by_assembly["GRCh37"].get(gene) or [])
+        hot_items = [{"position": h["position"], "ref_aa": h["ref_aa"],
+                      "declared": h["declared"],
+                      "is_stop": (h["residue"] or "").startswith("*")}
+                     for h in canonical_hotspots]
+        # Anchored once, on whichever build's sequence carries the residue. A protein
+        # alignment is build independent, so a hotspot anchored on a GRCh38 transcript
+        # still places correctly on a GRCh37 one -- which is what makes "switching from A
+        # to B, do I lose a hotspot?" answerable across builds at all.
+        anchored = {
+            "oncokb": anchor_positions(onco_items, "ANY", gene_sequences, proteins),
+            "hotspots": anchor_positions(hot_items, "ANY", gene_sequences, proteins),
+        }
+
+        map_cache = {}
+        for t in transcripts:
+            seq = seq_by_id.get(record_key(strip_mark(t["id"]), t["assembly"], t["type"]), "")
+            t["oncokb_positions"] = position_outcome(anchored["oncokb"], seq, map_cache)
+            t["hotspots_positions"] = position_outcome(anchored["hotspots"], seq, map_cache)
+
+        # Where each annotation lands on each transcript, so the gene page can show a
+        # position table for whichever pair is selected without re-aligning in the browser.
+        # Where each annotation lands on EVERY transcript, both builds. This is what the
+        # A -> B question needs: compare one hotspot's codon on A against its codon on B.
+        placements = {"oncokb": {}, "hotspots": {}}
+        for label, items, records in (("oncokb", onco_items, oncokb_by_gene.get(gene, [])),
+                                      ("hotspots", hot_items, canonical_hotspots)):
+            pool = anchored[label]
+            for i, record in enumerate(records):
+                anchor = pool[i][1] if i < len(pool) else ""
+                placed = {
+                    t["id"]: mapped_position(
+                        anchor,
+                        seq_by_id.get(record_key(strip_mark(t["id"]), t["assembly"],
+                                                 t["type"]), ""),
+                        items[i]["position"], map_cache)
+                    for t in transcripts
+                }
+                record["placed"] = placed
+                for tid, pos in placed.items():
+                    placements[label].setdefault(tid, []).append(pos)
+
         # ---- pairwise protein differences ----
+        # Pairs are keyed by the FULL versioned id on both sides. Keying by accession
+        # collided: MYD88 carries NM_002468.4 (309 aa, GRCh37) and NM_002468.5 (296 aa,
+        # GRCh38), so one pair overwrote the other and the 13-residue difference between
+        # the clinical and GRCh38 transcripts was reported as zero.
         pairs = {}
-        bases = [t["base"] for t in transcripts]
-        for i, a in enumerate(bases):
-            for b in bases[i + 1:]:
-                n = diff_count(seq_by_id.get(a), seq_by_id.get(b))
+        entries = [(strip_mark(t["id"]),
+                    record_key(strip_mark(t["id"]), t["assembly"], t["type"]))
+                   for t in transcripts]
+        for i, (id_a, key_a) in enumerate(entries):
+            for id_b, key_b in entries[i + 1:]:
+                n = diff_count(seq_by_id.get(key_a), seq_by_id.get(key_b))
                 if n is not None:
-                    pairs[f"{a}|{b}"] = n
+                    pairs["|".join(sorted((id_a, id_b)))] = n
 
         counts = {
             "oncokb": len(oncokb_by_gene.get(gene, [])),
-            "hotspots": len(hotspots_by_gene.get(gene, [])),
+            "hotspots": len(canonical_hotspots),
             "clinvar_path_lp": sum(1 for c in clinvar_by_gene.get(gene, {}).get("cls", [])
                                    if c in ("pathogenic", "likely_pathogenic")),
             "germline_intronic": len(germline_by_gene.get(gene, [])),
@@ -563,6 +932,16 @@ def main():
 
         warnings = build_warnings(gene, transcripts, preservation.get(gene),
                                   notes.get(gene, ""), retired)
+        for referenced, assembly, used, available in version_misses:
+            warnings.append({
+                "transcript": referenced,
+                "level": "medium",
+                "code": "version_not_in_assembly",
+                "text": (f"A list names {referenced}, but {assembly}'s annotation only "
+                         f"carries version(s) {', '.join(str(v) for v in available)} of "
+                         f"that accession. Version {used} was used instead, which may "
+                         f"encode a different protein."),
+            })
 
         index_genes.append({
             "gene": gene, "hgnc_id": entry["hgnc_id"],
@@ -573,6 +952,32 @@ def main():
             "picks": {k: picks[k] for k, _, _ in LISTS},
             "counts": counts,
             "warnings": warnings,
+            # versioned transcript id -> MANE status, so the table can tag a pick without
+            # loading the gene's shard
+            "mane": {t["id"]: t["mane"] for t in transcripts if t["mane"]},
+            # Per-transcript annotation outcomes, so the table can filter on whether a
+            # switch moves OncoKB positions, moves hotspots, or changes ClinVar coverage
+            # without fetching every shard.
+            # Per-transcript annotation positions, one array per transcript aligned with
+            # the gene's annotation order, so "does switching A to B lose or move a
+            # hotspot?" is a direct comparison rather than a per-pair precompute.
+            "hs_pos": {tid: [p if p else 0 for p in arr]
+                       for tid, arr in placements["hotspots"].items()},
+            "ok_pos": {tid: [p if p else 0 for p in arr]
+                       for tid, arr in placements["oncokb"].items()},
+            "tx": {
+                t["id"]: {
+                    "ok": [t["oncokb_positions"]["preserved"],
+                           t["oncokb_positions"]["shifted"],
+                           t["oncokb_positions"]["lost"]],
+                    "hs": [t["hotspots_positions"]["preserved"],
+                           t["hotspots_positions"]["shifted"],
+                           t["hotspots_positions"]["lost"]],
+                    "cv": int(t["clinvar_path_lp_coding"] or 0),
+                }
+                for t in transcripts
+                if t.get("oncokb_positions") and t.get("hotspots_positions")
+            },
             "pairs": pairs,
         })
 
@@ -599,11 +1004,15 @@ def main():
             "pairs": pairs,
             "annotations": {
                 "oncokb": oncokb_by_gene.get(gene, []),
-                "hotspots": hotspots_by_gene.get(gene, []),
+                # The canonical set, so this list is index-aligned with the hs_pos arrays
+                # in the index. Storing the GRCh38 list unconditionally desynchronised the
+                # two for genes whose hotspots are only curated on GRCh37 (WHR1).
+                "hotspots": canonical_hotspots,
                 "clinvar": clinvar_by_gene.get(gene, {"pos": [], "end": [], "ref": [],
                                                       "alt": [], "id": [], "cls": []}),
                 "germline_intronic": germline_by_gene.get(gene, []),
             },
+            "oncokb_shifts": shifts.get(gene, []),
             "baitset": (baits_in(baits, chrom, locus["start"], locus["end"])
                         if chrom and locus["start"] else []),
             "audit": {k: audit_row.get(k, "") for k in (

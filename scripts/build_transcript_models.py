@@ -263,8 +263,9 @@ def load_protein_lengths(assembly, source):
         return lengths
     with open(path, encoding="utf-8") as fh:
         for row in csv.DictReader(fh, delimiter="\t"):
-            base = row[id_col].split(".")[0]
-            lengths[base] = len(row["protein_sequence"] or "")
+            # Keyed by the full versioned id: NM_002468.4 is 309 aa and .5 is 296 aa, so
+            # collapsing them compares a model against the wrong protein.
+            lengths[row[id_col]] = len(row["protein_sequence"] or "")
     return lengths
 
 
@@ -333,7 +334,9 @@ def main():
                 row.update({"transcript_id": tid, "transcript_base": base,
                             "transcript_version": version or model.version,
                             "source": source, "assembly": assembly})
-                protein_length = lengths.get(base)
+                protein_length = lengths.get(tid)
+                if protein_length is None:
+                    protein_length = lengths.get(f"{base}.{row['transcript_version']}")
                 row["protein_length"] = protein_length if protein_length is not None else ""
                 if protein_length and row["cds_length"]:
                     # CDS covers the stop codon, so it should be 3 * (aa + 1).

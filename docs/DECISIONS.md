@@ -5,6 +5,50 @@ what alternative was available but not applied.
 
 ---
 
+## A0. The worst bug, found late: transcript versions were being dropped
+
+Every protein lookup keyed its dictionary on the bare accession
+(`seqs[row[id].split(".")[0]] = …`), and the protein-difference cache did the same. A
+RefSeq version bump can change the protein, so this silently destroyed exactly the
+differences the tool exists to surface.
+
+MYD88 is the case that exposed it. `NM_002468.4` (GRCh37, the clinical transcript) is
+**309 aa with L at 265**; `NM_002468.5` (GRCh38) is **296 aa with L at 252**. Collapsed to
+one key, the clinical protein was overwritten and the comparison reported **0 differences**
+— against a curator note that reads *"To use the GRCh38 transcript L265P would become
+L252P"*.
+
+Scale: 1,643 GRCh37 and 1,760 GRCh38 RefSeq accessions carry multiple versions with
+different proteins. Within the 907-gene universe, 25 genes were affected, including MYD88,
+NTHL1, TAP1, WT1, ETNK1, WHR1, CCN6, RYBP, TET3, CRLF2, BCORL1, MRTFA and RBM10.
+
+**Fixed** by a shared `ProteinIndex` keyed on the full versioned id (`lib_ids.py`), applied
+across every script, with pair-diff keys versioned on both sides in the data and in the
+front end. A `sameTranscript()` helper replaced accession comparison in the UI, where
+matching on the accession alone had also been returning the wrong assembly's record.
+
+Verified against the curator notes, which the pipeline now reproduces independently:
+
+| gene | computed | curator note |
+|---|---|---|
+| MYD88 | 13 | "L265P would become L252P" |
+| WT1 | 5 | "+5 shift to variants in GRCh38" |
+| NF1 | 21 | "+21bp shift to variants in GRCh38" |
+| ATRX / BRCA2 / PMS2 / HNF1A / TEK | 1 each | "except Q929" / "except V2466" / "position 541" / "position 560" / "except P346" |
+
+Before the fix MYD88, WT1, NF1 and TAP1 all read 0.
+
+Two follow-on corrections came from the same investigation. RefSeq protein indexes are now
+**backfilled across assemblies**, since an accession.version encodes the same protein
+either way — that resolved 22 of 27 "version not in this assembly" cases. And the RefSeq
+version index now scans **every release on disk** (GRCh37 p13 genomic, p13 and p10
+top_level, GRCh38 p14 and p12) rather than one per assembly, because GRM1's NM_000838.3,
+SETD1B's NM_015048.1 and TET3's NM_144993.1 exist only in the older top_level files. Those
+three were being reported as withdrawn when they are merely superseded. Withdrawn
+transcripts fell from 11 to 3, and genes carrying any warning from 49 to 24.
+
+---
+
 ## A. Bugs found in source data
 
 ### A1. Cancer hotspots GRCh37 cites the wrong transcript for two genes
@@ -88,14 +132,38 @@ not bimodal, so no threshold cleanly separates within-target from between-target
 **What would fix it exactly:** IDT's `xgen-exome-hyb-panel-v2-targets-hg38.bed`. Drop it in
 and coverage stops being modelled.
 
-### B2. GTEx cannot match Ensembl 111
-The API exposes GENCODE v26 (`gtex_v8`) and v39 (`gtex_v10`) only. GENCODE v45 = Ensembl 111
-is not offered.
+### B2. GTEx annotation version — I got this wrong twice, now corrected
 
-**Done:** `gtex_v10` (v39 ≈ Ensembl 105) as primary, `gtex_v8` as fallback, matching on bare
-ENST, with the dataset recorded per row. Coverage is 892/907 genes, all from v10; the 7
-misses are TRA/TRB/TRD/TRG, RMRP, IGLL5 and BIVM-ERCC5.
-**Note:** v8 and v10 TPMs come from different pipelines and are not comparable.
+**What I first said:** "GTEx does not publish a GENCODE v45 (= Ensembl 111) quantification;
+the closest available is gtex_v10 on GENCODE v39 (≈ Ensembl 105)."
+
+**What is actually true:** GTEx publishes five releases, and I had only looked at two of
+them.
+
+| dataset | GENCODE | ≈ Ensembl | build |
+|---|---|---|---|
+| gtex_v7 | v19 | 74 | GRCh37 |
+| gtex_v8 | v26 | 88 | GRCh38 |
+| gtex_v10 | v39 | 105 | GRCh38 |
+| **gtex_v11** | **v47** | **113** | GRCh38 |
+
+`gtex_v11` on GENCODE v47 is both the newest and much closer to the Ensembl 111 used
+everywhere else than v39 was.
+
+**The consequence:** querying only v10 reported newer accessions as absent from GTEx
+entirely. PBRM1's `ENST00000707071.1` — the MSKCC GRCh38 canonical — is not in GENCODE v39,
+so it showed as "not in GTEx". In `gtex_v11` it is **rank 2 of 21 transcripts at 1.33 TPM**.
+I compounded the error by building an explanation around the wrong conclusion ("this
+accession postdates GENCODE v39"), which was a true fact used to justify not looking
+further.
+
+**Fixed:** `DATASETS` is now `[gtex_v11/v47, gtex_v10/v39, gtex_v8/v26]`, newest first,
+with the older releases as fallback. The script carries a note to check
+`/api/v2/metadata/dataset` before concluding an accession is missing rather than unqueried.
+
+**Also fixed while re-running:** `socket.timeout` on Python 3.9 is an alias of `OSError`,
+not `TimeoutError`, so it escaped the retry handler and killed a long run outright. The
+handler now catches `OSError`.
 
 ### B3. OncoKB variants are keyed by (gene, alteration, **setting**)
 You asked for one row per alteration. Somatic and germline curation can disagree in

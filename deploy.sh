@@ -1,7 +1,8 @@
 #!/bin/bash
 set -e
 
-# Deploy to GitHub Pages
+# Manual deploy to GitHub Pages, as a fallback.
+# Normal deploys happen through .github/workflows/deploy.yml on every push to main.
 # Usage: ./deploy.sh
 # Prerequisites:
 #   1. Create a GitHub repo
@@ -9,12 +10,11 @@ set -e
 #   3. Enable GitHub Pages in repo settings (source: gh-pages branch)
 #   4. Set `base` in vite.config.ts to '/repo-name/' for GitHub Pages subpath
 
-REPO="git@github.com:leexgh/transcript-compare.git"
+REPO="git@github.com:leexgh/transcripts-compare.git"
 
 cd "$(dirname "$0")"
+# vite copies everything under public/ into dist/, including data/ -- no manual copy.
 npm run build
-mkdir -p dist/data
-cp public/data/gene_data.json dist/data/gene_data.json
 
 cd dist
 git init

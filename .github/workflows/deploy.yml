@@ -31,10 +31,13 @@ jobs:
       - run: npm ci
       - run: npm run build
 
-      - name: Copy data to dist
+      # No manual copy step: vite already emits everything under public/ into dist/,
+      # which is how public/data/v2/ (the visualiser's bundle) reaches the site.
+      - name: Check the data bundle made it into the build
         run: |
-          mkdir -p dist/data
-          cp public/data/gene_data.json dist/data/gene_data.json
+          test -f dist/data/v2/index.json
+          test -d dist/data/v2/genes
+          echo "shards: $(ls dist/data/v2/genes | wc -l)"
 
       - uses: actions/configure-pages@v4
       - uses: actions/upload-pages-artifact@v3

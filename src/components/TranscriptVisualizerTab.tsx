@@ -1,14 +1,17 @@
 import React, { useMemo, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 import { useVisualizerIndex } from '../hooks/useVisualizer'
 import CanonicalPickFlow from './CanonicalPickFlow'
 import {
-  pickFor, pairDiff, stripMark, versionMark, baseId, markTooltip,
-  type IndexGene, type VisualizerIndex,
+  pickFor, pairDiff, stripMark, versionMark, sameTranscript, markTooltip, maneLabel,
+  warningsFor, annotationChanges, comparePlacements,
+  type IndexGene, type VisualizerIndex, type ManeStatus,
 } from '../lib/visualizer'
 
-const DEFAULT_A = 'mskcc_isoform_grch38'
-const DEFAULT_B = 'lv7_dmp_isoform'
+const DEFAULT_A = 'lv7_dmp_isoform'
+const DEFAULT_B = 'mskcc_isoform_grch38'
+
+type Scope = 'union' | 'a' | 'b'
 
 type ColumnKey =
   | 'hgnc_id' | 'txA' | 'txB' | 'diff'
@@ -26,28 +29,70 @@ interface ColumnDef {
 const OPTIONAL_COLUMNS: ColumnDef[] = [
   { key: 'txA',      label: 'Transcript A',   tooltip: 'Transcript chosen by list A', numeric: false },
   { key: 'txB',      label: 'Transcript B',   tooltip: 'Transcript chosen by list B', numeric: false },
-  { key: 'diff',     label: 'Protein diff',   tooltip: 'Residues differing between the two transcripts', numeric: true },
+  { key: 'diff',     label: 'Protein seq diff', tooltip: 'Protein sequence differences between the two transcripts', numeric: true },
   { key: 'hgnc_id',  label: 'HGNC ID',        tooltip: 'HGNC identifier', numeric: false },
   { key: 'oncokb',   label: 'OncoKB',         tooltip: 'OncoKB variants curated on this gene', numeric: true },
   { key: 'hotspots', label: 'Hotspots',       tooltip: 'Cancer hotspot variants', numeric: true },
   { key: 'clinvar',  label: 'ClinVar P/LP',   tooltip: 'Pathogenic + likely pathogenic ClinVar variants', numeric: true },
   { key: 'germline', label: 'Germline intronic', tooltip: 'Germline intronic variants (GRCh37)', numeric: true },
 ]
-const DEFAULT_VISIBLE: ColumnKey[] = ['diff']
+const DEFAULT_VISIBLE: ColumnKey[] = ['txA', 'txB', 'diff']
+
+// Short labels for the warning pills. Anything not listed falls back to its code with
+// underscores replaced, so a new warning type never shows a wrong label.
+const WARNING_PILL: Record<string, string> = {
+  oncokb_position_shift:     'OncoKB position shift',
+  oncokb_unlocatable:        'OncoKB unplaceable',
+  oncokb_frame_disagreement: 'OncoKB frame mismatch',
+  retired_transcript:        'Withdrawn transcript',
+  wrong_assembly_transcript: 'Wrong assembly',
+  version_not_in_assembly:   'Version substituted',
+  lift_failed:               'No GRCh38 lift',
+}
 
 interface Row {
   gene:     IndexGene
   idA:      string
   idB:      string
+  maneA:    ManeStatus
+  maneB:    ManeStatus
   diff:     number | null
   status:   'same' | 'different' | 'only-a' | 'only-b' | 'neither'
+}
+
+/**
+ * Does switching from A to B change how an annotation sits on the transcript?
+ *
+ * Each transcript carries its [preserved, shifted, lost] profile measured against the
+ * clinical GRCh37 protein, so "the switch moves something" is simply the two profiles
+ * disagreeing. That is cheap to evaluate for every gene and needs no per-pair precompute.
+ */
+function matchesAnnotation(row: Row, filter: string): boolean {
+  const a = row.gene.tx?.[stripMark(row.idA)]
+  const b = row.gene.tx?.[stripMark(row.idB)]
+  if (!a || !b) return false
+  const ia = stripMark(row.idA), ib = stripMark(row.idB)
+  switch (filter) {
+    case 'oncokb': {
+      const c = comparePlacements(row.gene.ok_pos?.[ia], row.gene.ok_pos?.[ib])
+      return c.shifted > 0 || c.lost > 0
+    }
+    case 'hotspots': {
+      const c = comparePlacements(row.gene.hs_pos?.[ia], row.gene.hs_pos?.[ib])
+      return c.shifted > 0 || c.lost > 0
+    }
+    case 'clinvar-loss': return b.cv < a.cv
+    case 'clinvar-gain': return b.cv > a.cv
+    default:             return true
+  }
 }
 
 function statusOf(idA: string, idB: string, diff: number | null): Row['status'] {
   if (!idA && !idB) return 'neither'
   if (idA && !idB) return 'only-a'
   if (!idA && idB) return 'only-b'
-  if (baseId(idA) === baseId(idB)) return 'same'
+  // Compared at full version: the same accession at two versions can be two proteins.
+  if (sameTranscript(idA, idB)) return 'same'
   return diff === 0 ? 'same' : 'different'
 }
 
@@ -63,17 +108,26 @@ const STATUS_LABEL: Record<Row['status'], string> = {
   'only-b': 'Only in B', neither: 'In neither',
 }
 
-function TranscriptCell({ id }: { id: string }) {
+function TranscriptCell({ id, mane }: { id: string; mane?: ManeStatus }) {
   if (!id) return <span className="text-gray-400">—</span>
   const mark = versionMark(id)
   return (
-    <span className="font-mono text-xs">
-      {stripMark(id)}
+    <span className="inline-flex items-center gap-1 whitespace-nowrap">
+      <span className="font-mono text-xs">{stripMark(id)}</span>
       {mark && (
         <span
           className={mark === '!' ? 'text-red-500' : 'text-amber-500'}
           title={markTooltip(mark)}
         >{mark}</span>
+      )}
+      {mane && (
+        <span
+          title={maneLabel(mane)}
+          className={`rounded px-1 py-0.5 text-[9px] font-semibold ${
+            mane === 'mane_select'
+              ? 'bg-emerald-100 text-emerald-800'
+              : 'bg-sky-100 text-sky-800'}`}
+        >{mane === 'mane_select' ? 'MANE Select' : 'MANE Plus Clinical'}</span>
       )}
     </span>
   )
@@ -85,11 +139,12 @@ function derivedNote(row: Row, index: VisualizerIndex): string {
   if (status === 'only-a') return 'Present only in list A — the other list has no transcript for this gene.'
   if (status === 'only-b') return 'Present only in list B — the other list has no transcript for this gene.'
   if (status === 'neither') return 'Neither list carries a transcript for this gene.'
-  if (baseId(idA) === baseId(idB)) return 'Both lists choose the same transcript.'
+  if (sameTranscript(idA, idB)) return 'Both lists choose the same transcript.'
   if (diff === 0) return 'Different transcript ids but an identical protein — nothing shifts.'
+  if (diff === null) return 'The two proteins could not be compared.'
 
   const bits: string[] = []
-  if (diff !== null) bits.push(`${diff} residue${diff === 1 ? '' : 's'} differ`)
+  if (diff !== null) bits.push(`${diff} protein sequence difference${diff === 1 ? '' : 's'}`)
   else bits.push('protein sequences could not be compared')
   if (gene.counts.oncokb) bits.push(`${gene.counts.oncokb} OncoKB variant${gene.counts.oncokb === 1 ? '' : 's'} to re-check`)
   if (gene.counts.hotspots) bits.push(`${gene.counts.hotspots} hotspot${gene.counts.hotspots === 1 ? '' : 's'}`)
@@ -101,7 +156,6 @@ function derivedNote(row: Row, index: VisualizerIndex): string {
 export default function TranscriptVisualizerTab() {
   const { data, loading, error } = useVisualizerIndex()
   const [params, setParams] = useSearchParams()
-  const navigate = useNavigate()
   const [showColumns, setShowColumns] = useState(false)
 
   const listA = params.get('a') ?? DEFAULT_A
@@ -132,22 +186,65 @@ export default function TranscriptVisualizerTab() {
     for (const gene of data.genes) {
       const idA = pickFor(gene, listA)
       const idB = pickFor(gene, listB)
-      if (!idA && !idB) continue       // union of the two lists only
+      if (!idA && !idB) continue
       const diff = pairDiff(gene, idA, idB)
-      out.push({ gene, idA, idB, diff, status: statusOf(idA, idB, diff) })
+      out.push({
+        gene, idA, idB, diff,
+        maneA: gene.mane?.[stripMark(idA)] ?? null,
+        maneB: gene.mane?.[stripMark(idB)] ?? null,
+        status: statusOf(idA, idB, diff),
+      })
     }
     return out
   }, [data, listA, listB])
 
+  const counts = useMemo(() => ({
+    union: rows.length,
+    a: rows.filter(r => r.idA).length,
+    b: rows.filter(r => r.idB).length,
+  }), [rows])
+
+  // Default to the smaller list: it is the one whose genes are all comparable, so it
+  // avoids a table dominated by rows that exist on one side only.
+  const defaultScope: Scope = counts.a === 0 || counts.b === 0
+    ? 'union'
+    : counts.a <= counts.b ? 'a' : 'b'
+  const scope = (params.get('scope') as Scope | null) ?? defaultScope
+
+  const scoped = useMemo(() => {
+    if (scope === 'a') return rows.filter(r => r.idA)
+    if (scope === 'b') return rows.filter(r => r.idB)
+    return rows
+  }, [rows, scope])
+
+  // Status chips and the MANE chips are filters, not just counters.
+  const statusFilter = params.get('status') as Row['status'] | null
+  const maneFilter = params.get('mane')   // 'a:mane' | 'a:not' | 'b:mane' | 'b:not'
+  // 'oncokb' | 'hotspots' | 'clinvar-loss' | 'clinvar-gain'
+  const annoFilter = params.get('anno')
+  const narrowed = useMemo(() => {
+    let out = scoped
+    if (statusFilter) out = out.filter(r => r.status === statusFilter)
+    if (maneFilter) {
+      const [side, want] = maneFilter.split(':')
+      out = out.filter(r => {
+        const m = side === 'a' ? r.maneA : r.maneB
+        return want === 'mane' ? !!m : !m
+      })
+    }
+    if (annoFilter) out = out.filter(r => matchesAnnotation(r, annoFilter))
+    return out
+  }, [scoped, statusFilter, maneFilter, annoFilter])
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
-    if (!q) return rows
-    return rows.filter(r =>
+    if (!q) return narrowed
+    return narrowed.filter(r =>
       r.gene.gene.toLowerCase().includes(q)
       || r.gene.hgnc_id.toLowerCase().includes(q)
       || r.idA.toLowerCase().includes(q)
       || r.idB.toLowerCase().includes(q))
-  }, [rows, search])
+  }, [narrowed, search])
 
   const sorted = useMemo(() => {
     const value = (r: Row): number | string => {
@@ -196,14 +293,16 @@ export default function TranscriptVisualizerTab() {
     </th>
   )
 
-  const summary = sorted.reduce((acc, r) => { acc[r.status]++; return acc },
+  const activeFilters = (statusFilter ? 1 : 0) + (maneFilter ? 1 : 0) + (annoFilter ? 1 : 0)
+  const summary = scoped.reduce((acc, r) => { acc[r.status]++; return acc },
     { same: 0, different: 0, 'only-a': 0, 'only-b': 0, neither: 0 } as Record<Row['status'], number>)
 
   return (
     <div className="flex flex-col flex-1 overflow-hidden">
       <CanonicalPickFlow />
 
-      <div className="flex flex-wrap items-end gap-3 px-4 py-3 border-b bg-white">
+      {/* Row 1: the two isoform lists, side by side */}
+      <div className="flex flex-wrap items-end gap-4 border-b bg-white px-4 py-3">
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-gray-600">Isoform list A</span>
           <select
@@ -229,7 +328,112 @@ export default function TranscriptVisualizerTab() {
             ))}
           </select>
         </label>
+      </div>
 
+      {/* Row 2: gene set and filters */}
+      <div className="flex flex-wrap items-end gap-3 px-4 py-3 border-b bg-white">
+        <div className="flex flex-wrap items-end gap-3">
+          {/* Gene set: which side of the comparison to list */}
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-gray-600">Gene set</span>
+            <div className="inline-flex overflow-hidden rounded border">
+              {([
+                ['a', `A only (${counts.a})`],
+                ['b', `B only (${counts.b})`],
+                ['union', `A + B (${counts.union})`],
+              ] as [Scope, string][]).map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => update({ scope: key === defaultScope ? null : key })}
+                  className={`px-2 py-1 text-xs ${scope === key
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-white text-gray-600 hover:bg-gray-50'}`}
+                >{label}</button>
+              ))}
+            </div>
+          </div>
+
+          {/* Filters, grouped and visibly bounded so they read as controls */}
+          <fieldset className="rounded border border-gray-300 px-2 pb-1.5 pt-0">
+            <legend className="px-1 text-[11px] font-medium text-gray-500">
+              Filters{activeFilters > 0 && (
+                <span className="ml-1 rounded-full bg-blue-600 px-1.5 text-[10px] text-white">
+                  {activeFilters}
+                </span>
+              )}
+            </legend>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] text-gray-500">Status</span>
+                {(['same', 'different', 'only-a', 'only-b'] as const).map(st =>
+                  summary[st] ? (
+                    <button
+                      key={st}
+                      onClick={() => update({ status: statusFilter === st ? null : st })}
+                      title={statusFilter === st ? 'Click to clear' : 'Click to filter'}
+                      className={`rounded px-1.5 py-0.5 text-xs hover:brightness-95 ${STATUS_STYLE[st]} ${
+                        statusFilter === st ? 'ring-2 ring-gray-600' : ''}`}
+                    >{STATUS_LABEL[st]} {summary[st]}</button>
+                  ) : null)}
+              </div>
+
+              <div className="flex items-center gap-1 border-l pl-3">
+                <span className="text-[11px] text-gray-500">MANE</span>
+                {([
+                  ['a:mane', 'A is MANE'], ['a:not', 'A is not MANE'],
+                  ['b:mane', 'B is MANE'], ['b:not', 'B is not MANE'],
+                ] as [string, string][]).map(([key, label]) => (
+                  <button
+                    key={key}
+                    onClick={() => update({ mane: maneFilter === key ? null : key })}
+                    title={maneFilter === key ? 'Click to clear' : 'Click to filter'}
+                    className={`rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50 ${
+                      maneFilter === key
+                        ? 'border-emerald-600 bg-emerald-600 text-white'
+                        : 'border-gray-300 bg-white text-gray-700'}`}
+                  >{label}</button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1 border-l pl-3">
+                <span className="text-[11px] text-gray-500">Annotation</span>
+                {([
+                  ['oncokb', 'OncoKB shift'],
+                  ['hotspots', 'Hotspot shift'],
+                  ['clinvar-loss', 'ClinVar loss'],
+                  ['clinvar-gain', 'ClinVar gain'],
+                ] as [string, string][]).map(([key, label]) => (
+                  <button
+                    key={key}
+                    onClick={() => update({ anno: annoFilter === key ? null : key })}
+                    title={annoFilter === key ? 'Click to clear' : 'Click to filter'}
+                    className={`rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50 ${
+                      annoFilter === key
+                        ? 'border-amber-600 bg-amber-600 text-white'
+                        : 'border-gray-300 bg-white text-gray-700'}`}
+                  >{label}</button>
+                ))}
+              </div>
+
+              {activeFilters > 0 && (
+                <button
+                  onClick={() => update({ status: null, mane: null, anno: null })}
+                  className="rounded border border-gray-400 bg-white px-1.5 py-0.5 text-xs hover:bg-gray-50"
+                >Clear</button>
+              )}
+            </div>
+          </fieldset>
+
+        </div>
+
+        <div className="ml-auto pb-1 text-xs text-gray-600">
+          <span className="font-medium">{sorted.length}</span> genes
+        </div>
+
+      </div>
+
+      {/* Row 3: search and column visibility */}
+      <div className="flex flex-wrap items-end gap-3 border-b bg-white px-4 py-3">
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-gray-600">Search</span>
           <input
@@ -269,18 +473,6 @@ export default function TranscriptVisualizerTab() {
             </div>
           )}
         </div>
-
-        <div className="ml-auto text-xs text-gray-600">
-          <div className="font-medium">{sorted.length} genes in the union</div>
-          <div className="flex gap-2 mt-0.5">
-            {(['same', 'different', 'only-a', 'only-b'] as const).map(s =>
-              summary[s] ? (
-                <span key={s} className={`px-1.5 py-0.5 rounded ${STATUS_STYLE[s]}`}>
-                  {STATUS_LABEL[s]}: {summary[s]}
-                </span>
-              ) : null)}
-          </div>
-        </div>
       </div>
 
       <div className="flex-1 overflow-auto">
@@ -288,7 +480,7 @@ export default function TranscriptVisualizerTab() {
           <thead className="sticky top-0 bg-gray-50 border-b z-10">
             <tr>
               {header('gene', 'Gene')}
-              {header('role', 'OncoKB role', 'Oncogene / tumour suppressor classification')}
+              {header('role', 'Gene Type', 'OncoKB gene type: oncogene / tumour suppressor')}
               {OPTIONAL_COLUMNS.filter(c => visible.has(c.key)).map(c =>
                 header(c.key, c.key === 'txA' ? `A: ${labelOf(listA)}`
                   : c.key === 'txB' ? `B: ${labelOf(listB)}` : c.label, c.tooltip))}
@@ -302,16 +494,18 @@ export default function TranscriptVisualizerTab() {
               return (
                 <tr key={g.gene} className="border-b hover:bg-blue-50/40">
                   <td className="px-3 py-1.5">
-                    <button
-                      onClick={() => navigate(`/gene/${encodeURIComponent(g.gene)}?a=${listA}&b=${listB}`)}
+                    <a
+                      href={`#/gene/${encodeURIComponent(g.gene)}?a=${listA}&b=${listB}`}
+                      target="_blank"
+                      rel="noreferrer"
                       className="font-medium text-blue-700 hover:underline"
                     >
                       {g.gene}
-                    </button>
+                    </a>
                   </td>
                   <td className="px-3 py-1.5 text-xs text-gray-700">{g.role || '—'}</td>
-                  {visible.has('txA') && <td className="px-3 py-1.5"><TranscriptCell id={row.idA} /></td>}
-                  {visible.has('txB') && <td className="px-3 py-1.5"><TranscriptCell id={row.idB} /></td>}
+                  {visible.has('txA') && <td className="px-3 py-1.5"><TranscriptCell id={row.idA} mane={row.maneA} /></td>}
+                  {visible.has('txB') && <td className="px-3 py-1.5"><TranscriptCell id={row.idB} mane={row.maneB} /></td>}
                   {visible.has('diff') && (
                     <td className="px-3 py-1.5 text-right tabular-nums">
                       {row.diff === null ? <span className="text-gray-400">n/a</span>
@@ -330,9 +524,32 @@ export default function TranscriptVisualizerTab() {
                     </span>
                   </td>
                   <td className="px-3 py-1.5 text-xs text-gray-700 max-w-xl">
-                    {g.warnings?.length > 0 && (
+                    {(() => {
+                      const ia = stripMark(row.idA), ib = stripMark(row.idB)
+                      const changes = annotationChanges(
+                        g.tx?.[ia], g.tx?.[ib],
+                        { a: g.ok_pos?.[ia], b: g.ok_pos?.[ib] },
+                        { a: g.hs_pos?.[ia], b: g.hs_pos?.[ib] })
+                      return changes.length > 0 && (
+                        <div className="mb-1 flex flex-wrap gap-1">
+                          {changes.map(c => (
+                            <span
+                              key={c.code}
+                              title={c.text}
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                c.code.endsWith('_loss') && c.code !== 'clinvar_loss'
+                                  ? 'bg-red-100 text-red-800'
+                                  : c.code === 'clinvar_loss' ? 'bg-red-100 text-red-800'
+                                  : c.code === 'clinvar_gain' ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-amber-100 text-amber-800'}`}
+                            >{c.label} {c.count}</span>
+                          ))}
+                        </div>
+                      )
+                    })()}
+                    {warningsFor(g.warnings ?? [], [row.idA, row.idB], false).length > 0 && (
                       <div className="mb-1 flex flex-wrap gap-1">
-                        {g.warnings.map((w, i) => (
+                        {warningsFor(g.warnings ?? [], [row.idA, row.idB], false).map((w, i) => (
                           <span
                             key={i}
                             title={w.text}
@@ -341,11 +558,7 @@ export default function TranscriptVisualizerTab() {
                                 : w.level === 'medium' ? 'bg-amber-100 text-amber-800'
                                 : 'bg-gray-100 text-gray-600'}`}
                           >
-                            {w.code === 'oncokb_renumbering' ? 'OncoKB renumbered'
-                              : w.code === 'retired_transcript' ? 'Retired transcript'
-                              : w.code === 'lift_failed' ? 'No GRCh38 lift'
-                              : w.code === 'guessed_version' ? 'Guessed version'
-                              : 'Baitset gap'}
+                            {WARNING_PILL[w.code] ?? w.code.replace(/_/g, ' ')}
                           </span>
                         ))}
                       </div>

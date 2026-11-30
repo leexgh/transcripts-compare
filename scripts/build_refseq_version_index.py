@@ -26,10 +26,24 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILES = os.path.join(ROOT, "files")
 OUT = os.path.join(FILES, "output")
 
-SOURCES = [
-    ("GRCh37", "GCF_000001405.25_GRCh37.p13_genomic.gff", "refseq_versions_grch37.tsv"),
-    ("GRCh38", "GCF_000001405.40_GRCh38.p14_genomic.gff", "refseq_versions_grch38.tsv"),
-]
+# Every RefSeq release present is scanned, not just the newest per assembly. An isoform
+# list may name a version that only an older release carried: GRM1's NM_000838.3,
+# SETD1B's NM_015048.1 and TET3's NM_144993.1 exist only in the GRCh37 top_level files,
+# and EP400's NM_015409.4 only in p12 and the top_level files. Treating those as retired
+# because the newest GFF lacks them is wrong -- they are superseded, not withdrawn.
+SOURCES = {
+    "GRCh37": [
+        ("GCF_000001405.25_GRCh37.p13_genomic.gff", "GRCh37.p13"),
+        ("ref_GRCh37.p13_top_level.gff3", "GRCh37.p13 top_level"),
+        ("ref_GRCh37.p10_top_level.gff3", "GRCh37.p10 top_level"),
+    ],
+    "GRCh38": [
+        ("GCF_000001405.40_GRCh38.p14_genomic.gff", "GRCh38.p14"),
+        ("GCF_000001405.38_GRCh38.p12_genomic.gff", "GRCh38.p12"),
+    ],
+}
+OUT_NAMES = {"GRCh37": "refseq_versions_grch37.tsv",
+             "GRCh38": "refseq_versions_grch38.tsv"}
 
 TRANSCRIPT_FEATURES = {"mRNA", "transcript", "ncRNA", "rRNA", "tRNA", "primary_transcript",
                        "lnc_RNA", "snRNA", "snoRNA", "miRNA", "antisense_RNA",
@@ -38,8 +52,8 @@ TRANSCRIPT_FEATURES = {"mRNA", "transcript", "ncRNA", "rRNA", "tRNA", "primary_t
 ID_RE = re.compile(r"transcript_id=([A-Za-z_0-9.]+)")
 
 
-def scan(path):
-    versions = defaultdict(set)
+def scan(path, versions=None):
+    versions = defaultdict(set) if versions is None else versions
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if line[0] == "#":
@@ -58,24 +72,35 @@ def scan(path):
 
 
 def main():
-    for build, gff_name, out_name in SOURCES:
-        gff = os.path.join(FILES, "input", gff_name)
-        if not os.path.exists(gff):
-            print(f"[ERROR] missing {gff}", file=sys.stderr)
-            continue
-        print(f"scanning {gff_name} …", flush=True)
-        versions = scan(gff)
+    for build, releases in SOURCES.items():
+        versions = defaultdict(set)
+        provenance = defaultdict(set)
+        for name, label in releases:
+            gff = os.path.join(FILES, "input", name)
+            if not os.path.exists(gff):
+                print(f"  [skip] missing {name}", file=sys.stderr)
+                continue
+            print(f"scanning {label}: {name} …", flush=True)
+            before = {b: set(v) for b, v in versions.items()}
+            scan(gff, versions)
+            added = sum(len(v - before.get(b, set())) for b, v in versions.items())
+            for base, vs in versions.items():
+                for v in vs - before.get(base, set()):
+                    provenance[(base, v)].add(label)
+            print(f"    +{added} transcript versions")
+
         os.makedirs(OUT, exist_ok=True)
-        path = os.path.join(OUT, out_name)
+        path = os.path.join(OUT, OUT_NAMES[build])
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write("base_id\tversions\tlatest\n")
+            fh.write("base_id\tversions\tlatest\treleases\n")
             for base in sorted(versions):
                 vs = sorted(versions[base])
-                fh.write(f"{base}\t{','.join(str(v) for v in vs)}\t{vs[-1]}\n")
+                rel = ";".join(
+                    f"{v}:{'/'.join(sorted(provenance[(base, v)]))}" for v in vs)
+                fh.write(f"{base}\t{','.join(str(v) for v in vs)}\t{vs[-1]}\t{rel}\n")
         multi = sum(1 for v in versions.values() if len(v) > 1)
-        print(f"  {build}: {len(versions)} transcripts "
-              f"({multi} with more than one version in the file) "
-              f"-> {os.path.relpath(path, ROOT)}")
+        print(f"  {build}: {len(versions)} accessions, {multi} with more than one "
+              f"version across releases -> {os.path.relpath(path, ROOT)}\n")
 
 
 if __name__ == "__main__":

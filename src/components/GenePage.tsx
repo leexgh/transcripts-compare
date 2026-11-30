@@ -2,10 +2,12 @@ import React, { useMemo } from 'react'
 import { useParams, useSearchParams, Link } from 'react-router-dom'
 import { useVisualizerIndex, useGeneShard } from '../hooks/useVisualizer'
 import GeneBrowser from './GeneBrowser'
+import SequenceCompare from './SequenceCompare'
 import {
-  pickFor, pairDiff, baseId, stripMark, versionMark, maneLabel, markTooltip,
-  WARNING_STYLE,
-  type TranscriptRecord, type GeneShard, type IndexGene,
+  pickFor, pairDiff, stripMark, versionMark, sameTranscript, maneLabel, markTooltip,
+  WARNING_STYLE, exonsOn38, cdsOn38, warningsFor, annotationChanges,
+  SOURCE_ANNOTATION_CODES,
+  type TranscriptRecord, type GeneShard, type IndexGene, type Warning,
 } from '../lib/visualizer'
 
 const DEFAULT_A = 'mskcc_isoform_grch38'
@@ -20,11 +22,19 @@ function TxBadge({ t }: { t: TranscriptRecord }) {
         <span className={mark === '!' ? 'text-red-500' : 'text-amber-500'}
               title={markTooltip(mark, t.assembly)}>{mark}</span>
       )}
-      {t.mane && (
-        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+      {t.mane ? (
+        <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+          t.mane === 'mane_select'
+            ? 'bg-emerald-100 text-emerald-800'
+            : 'bg-sky-100 text-sky-800'}`}>
           {maneLabel(t.mane)}
         </span>
-      )}
+      ) : t.mane_other_version ? (
+        <span
+          title={`This accession is ${maneLabel(t.mane_other_version)} in MANE v1.2, but at a different version`}
+          className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-600"
+        >{maneLabel(t.mane_other_version)} (other version)</span>
+      ) : null}
       <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-600">
         {t.assembly}
       </span>
@@ -32,77 +42,208 @@ function TxBadge({ t }: { t: TranscriptRecord }) {
   )
 }
 
-/** What a reader should check, derived from the evidence rather than hand-written. */
-function buildFindings(
-  shard: GeneShard, gene: IndexGene | undefined,
-  a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
-): { tone: 'warn' | 'info' | 'ok'; text: string }[] {
-  const out: { tone: 'warn' | 'info' | 'ok'; text: string }[] = []
-  if (!a || !b) {
-    out.push({ tone: 'warn', text: 'One of the two lists has no transcript for this gene, so nothing can be compared.' })
-    return out
-  }
-  const diff = gene ? pairDiff(gene, a.id, b.id) : null
-
-  if (baseId(a.id) === baseId(b.id)) {
-    out.push({ tone: 'ok', text: 'Both lists choose the same transcript — no difference to review.' })
-  } else if (diff === 0) {
-    out.push({ tone: 'ok', text: 'Different transcript ids but an identical protein sequence. Codon numbering is unchanged, so no annotation moves.' })
-  } else if (diff !== null) {
-    out.push({ tone: 'warn', text: `Protein sequences differ at ${diff} residue${diff === 1 ? '' : 's'}. Any annotation curated in one frame may be renumbered in the other.` })
-  } else {
-    out.push({ tone: 'warn', text: 'The two proteins could not be aligned — at least one transcript has no protein sequence on record.' })
-  }
-
-  if (a.protein_length && b.protein_length && a.protein_length !== b.protein_length) {
-    out.push({ tone: 'info', text: `Lengths differ: ${stripMark(a.id)} is ${a.protein_length} aa, ${stripMark(b.id)} is ${b.protein_length} aa (${Math.abs(a.protein_length - b.protein_length)} aa apart).` })
-  }
-  if (a.exon_count && b.exon_count && a.exon_count !== b.exon_count) {
-    out.push({ tone: 'info', text: `Exon counts differ: ${a.exon_count} vs ${b.exon_count}. Check the tracks for an exon present in only one transcript.` })
-  }
-  const utr = (t: TranscriptRecord) => `${t.utr5_length || '?'} / ${t.utr3_length || '?'}`
-  if (utr(a) !== utr(b)) {
-    out.push({ tone: 'info', text: `UTR lengths differ (5'/3'): ${utr(a)} vs ${utr(b)} bp.` })
-  }
-
-  const counts = shard.annotations
-  if (counts.oncokb.length) {
-    out.push({ tone: counts.oncokb.length && diff ? 'warn' : 'info',
-      text: `${counts.oncokb.length} OncoKB variant${counts.oncokb.length === 1 ? '' : 's'} curated on this gene${diff ? ' — confirm each still lands on the same codon' : ''}.` })
-  }
-  if (counts.hotspots.length) {
-    out.push({ tone: diff ? 'warn' : 'info',
-      text: `${counts.hotspots.length} cancer hotspot record${counts.hotspots.length === 1 ? '' : 's'}${diff ? ' may be renumbered' : ''}.` })
-  }
-  if (counts.germline_intronic.length) {
-    out.push({ tone: 'info', text: `${counts.germline_intronic.length} germline intronic variant${counts.germline_intronic.length === 1 ? '' : 's'} — enable that track and the non-coding view to see where they sit.` })
-  }
-
-  for (const t of [a, b]) {
-    const frac = parseFloat(t.baitset_fraction)
-    if (t.assembly === 'GRCh38' && !isNaN(frac) && frac < 1) {
-      out.push({ tone: 'warn', text: `Baitset does not fully cover ${stripMark(t.id)}: ${(frac * 100).toFixed(1)}% of coding bases captured, ${t.baitset_exons_uncovered} exon(s) incomplete.` })
-    }
-    if (t.assembly === 'GRCh37' && t.lift_ok === false) {
-      out.push({ tone: 'warn', text: `${stripMark(t.id)} could not be lifted to GRCh38, so it is not drawn on the shared axis.` })
+/** Count annotations that fall inside a transcript's exons, for the side-by-side table. */
+function annotationsIn(shard: GeneShard, t: TranscriptRecord | undefined) {
+  if (!t) return { clinvar: 0, oncokb: 0, hotspots: 0, germline: 0 }
+  const exons = exonsOn38(t)
+  const inExon = (p: number) => exons.some(([s, e]) => p >= s && p <= e)
+  const cv = shard.annotations.clinvar
+  let clinvar = 0
+  for (let i = 0; i < cv.pos.length; i++) {
+    if ((cv.cls[i] === 'pathogenic' || cv.cls[i] === 'likely_pathogenic') && inExon(cv.pos[i])) {
+      clinvar++
     }
   }
-
-  const ga = a.gtex?.mean, gb = b.gtex?.mean
-  if (ga !== undefined && gb !== undefined && (ga > 0 || gb > 0)) {
-    const [hi, lo] = ga >= gb ? [a, b] : [b, a]
-    const hiV = Math.max(ga, gb), loV = Math.min(ga, gb)
-    if (hiV > 0 && (loV === 0 || hiV / Math.max(loV, 0.01) > 2)) {
-      out.push({ tone: 'info', text: `GTEx expression differs markedly: ${stripMark(hi.id)} at ${hiV.toFixed(2)} TPM vs ${stripMark(lo.id)} at ${loV.toFixed(2)} TPM (mean of tissue medians).` })
-    }
-  }
-  return out
+  const [cdsStart, cdsEnd] = cdsOn38(t)
+  const codons = cdsStart && cdsEnd && t.protein_length ? t.protein_length : 0
+  const oncokb = shard.annotations.oncokb.filter(
+    v => v.position !== null && v.position <= codons).length
+  const hotspots = shard.annotations.hotspots.filter(
+    h => h.position !== null && h.position <= codons).length
+  const germline = shard.annotations.germline_intronic.filter(
+    v => v.start !== null && t.tx_start !== null && t.tx_end !== null
+      && v.start >= t.tx_start && v.start <= t.tx_end).length
+  return { clinvar, oncokb, hotspots, germline }
 }
 
-const TONE_STYLE = {
-  warn: 'border-amber-300 bg-amber-50 text-amber-900',
-  info: 'border-blue-200 bg-blue-50 text-blue-900',
-  ok:   'border-emerald-200 bg-emerald-50 text-emerald-900',
+interface Metric {
+  label: string
+  a:     string | number
+  b:     string | number
+  differs: boolean
+}
+
+function buildMetrics(
+  shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
+  diff: number | null,
+): Metric[] {
+  const ca = annotationsIn(shard, a), cb = annotationsIn(shard, b)
+  const pos = (t: TranscriptRecord | undefined,
+               key: 'oncokb_positions' | 'hotspots_positions',
+               field: 'shifted' | 'lost') => {
+    const o = t?.[key]
+    return o && o.total ? o[field] : '—'
+  }
+  const v = (t: TranscriptRecord | undefined, key: keyof TranscriptRecord) =>
+    t ? (t[key] ?? '—') as string | number : '—'
+  const rows: Metric[] = [
+    { label: 'Protein length (aa)', a: v(a, 'protein_length'), b: v(b, 'protein_length'), differs: false },
+    { label: 'Protein differences', a: diff ?? '—', b: diff ?? '—', differs: !!diff },
+    { label: 'Exon count', a: v(a, 'exon_count'), b: v(b, 'exon_count'), differs: false },
+    { label: 'CDS length (bp)', a: v(a, 'cds_length'), b: v(b, 'cds_length'), differs: false },
+    { label: 'Codon count', a: v(a, 'codon_count'), b: v(b, 'codon_count'), differs: false },
+    { label: "5′ UTR length (bp)", a: v(a, 'utr5_length'), b: v(b, 'utr5_length'), differs: false },
+    { label: "3′ UTR length (bp)", a: v(a, 'utr3_length'), b: v(b, 'utr3_length'), differs: false },
+    { label: 'OncoKB variants on transcript', a: ca.oncokb, b: cb.oncokb, differs: false },
+    { label: 'OncoKB positions shifted', a: pos(a, 'oncokb_positions', 'shifted'),
+      b: pos(b, 'oncokb_positions', 'shifted'), differs: false },
+    { label: 'OncoKB positions lost', a: pos(a, 'oncokb_positions', 'lost'),
+      b: pos(b, 'oncokb_positions', 'lost'), differs: false },
+    { label: 'Cancer hotspots on transcript', a: ca.hotspots, b: cb.hotspots, differs: false },
+    { label: 'Hotspot positions shifted', a: pos(a, 'hotspots_positions', 'shifted'),
+      b: pos(b, 'hotspots_positions', 'shifted'), differs: false },
+    { label: 'Hotspot positions lost', a: pos(a, 'hotspots_positions', 'lost'),
+      b: pos(b, 'hotspots_positions', 'lost'), differs: false },
+    { label: 'ClinVar P/LP in exons', a: ca.clinvar, b: cb.clinvar, differs: false },
+    { label: 'Germline intronic in span', a: ca.germline, b: cb.germline, differs: false },
+    { label: 'GTEx expression', a: gtexLabel(a), b: gtexLabel(b), differs: false },
+  ]
+  for (const row of rows) {
+    if (row.label === 'Protein differences') continue
+    row.differs = row.a !== '—' && row.b !== '—' && String(row.a) !== String(row.b)
+  }
+  return rows
+}
+
+function PositionTable({ title, rows, labelA, labelB, extraHeader }: {
+  title: string
+  rows: { name: string; extra: string; a: number | null; b: number | null }[]
+  labelA: string
+  labelB: string
+  extraHeader: string
+}) {
+  const moved = rows.filter(r => r.a !== r.b)
+  if (!moved.length) return null
+  return (
+    <div className="mt-2 max-h-72 overflow-auto rounded border border-gray-200">
+      <table className="w-full text-xs">
+        <thead className="sticky top-0 bg-gray-50 text-left text-gray-600">
+          <tr>
+            <th className="px-2 py-1 font-medium">{title}</th>
+            <th className="px-2 py-1 font-medium">Position on {labelA}</th>
+            <th className="px-2 py-1 font-medium">Position on {labelB}</th>
+            <th className="px-2 py-1 font-medium">{extraHeader}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {moved.map((r, i) => (
+            <tr key={i} className="border-t border-gray-100">
+              <td className="px-2 py-1 font-mono">{r.name}</td>
+              <td className="px-2 py-1 tabular-nums">
+                {r.a === null ? <span className="text-red-600">absent</span> : r.a}
+              </td>
+              <td className="px-2 py-1 font-semibold tabular-nums">
+                {r.b === null ? <span className="text-red-600">absent</span> : r.b}
+              </td>
+              <td className="px-2 py-1 text-gray-600">{r.extra || '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+
+/** GTEx as a rank within the gene, which is what the comparison actually turns on. */
+function gtexLabel(t: TranscriptRecord | undefined): string {
+  if (!t) return '—'
+  if (!t.gtex) {
+    const a = t.gtex_absent
+    if (!a) return 'not in GTEx'
+    const near = a.nearest
+      ? ` Closest quantified transcript is ${a.nearest.base} (${a.nearest.aa} aa, `
+        + `${a.nearest.aa_delta} aa apart), ranked ${a.nearest.rank} of `
+        + `${a.gene_transcripts_in_gtex}.`
+      : ''
+    return `Not quantified — ${a.reason}. GTEx does report `
+      + `${a.gene_transcripts_in_gtex} other transcripts for this gene `
+      + `(top ${a.gene_top_mean.toFixed(2)} TPM).${near}`
+  }
+  const { mean, rank, gene_transcripts_in_gtex, gene_top_mean } = t.gtex
+  if (!rank) return `${mean.toFixed(2)} TPM`
+  const ordinal = rank === 1 ? 'highest'
+    : rank === 2 ? '2nd highest'
+    : rank === 3 ? '3rd highest'
+    : `${rank}th highest`
+  const top = gene_top_mean !== null && gene_top_mean !== undefined && rank !== 1
+    ? ` (top is ${gene_top_mean.toFixed(2)})` : ''
+  return `${mean.toFixed(2)} TPM — ${ordinal} of `
+    + `${gene_transcripts_in_gtex} transcripts GTEx reports for this gene${top}`
+}
+
+/** One short paragraph: what changes going from A to B. */
+function buildSummary(
+  shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
+  diff: number | null,
+): string {
+  if (!a || !b) return 'Only one of the two lists has a transcript for this gene, so there is nothing to compare.'
+  if (sameTranscript(a.id, b.id)) return 'Both lists choose the same transcript — nothing changes.'
+
+  const parts: string[] = []
+  parts.push(diff === 0
+    ? 'The two transcripts encode an identical protein, so every annotated position keeps its codon number'
+    : diff !== null
+      ? `The proteins differ at ${diff} residue${diff === 1 ? '' : 's'}`
+      : 'The proteins could not be compared')
+
+  const shifts = shard.oncokb_shifts ?? []
+  const moved = shifts.filter(s => s.outcome === 'shifted').length
+  const lost = shifts.filter(s => s.outcome === 'lost').length
+  const total = shard.annotations.oncokb.length
+  if (total) {
+    if (lost) parts.push(`${lost} of ${total} OncoKB variants are lost and ${moved} shift position`)
+    else if (moved) parts.push(`${moved} of ${total} OncoKB variants shift position, none are lost`)
+    else parts.push(`all ${total} OncoKB variants stay at the same position`)
+  }
+  const hs = b.hotspots_positions
+  if (hs?.total) {
+    const moved = hs.shifted, gone = hs.lost
+    parts.push(gone
+      ? `${gone} of ${hs.total} cancer hotspot positions are lost and ${moved} shift`
+      : moved
+        ? `${moved} of ${hs.total} cancer hotspot positions shift, none are lost`
+        : `all ${hs.total} cancer hotspot positions stay put`)
+  }
+  if (a.exon_count !== b.exon_count) {
+    parts.push(`exon count goes from ${a.exon_count} to ${b.exon_count}`)
+  }
+
+  // ClinVar is counted inside each transcript's exons, so the delta is gain or loss of
+  // pathogenic variants that the transcript actually covers.
+  const ca = annotationsIn(shard, a), cb = annotationsIn(shard, b)
+  if (ca.clinvar !== cb.clinvar) {
+    const delta = cb.clinvar - ca.clinvar
+    parts.push(delta > 0
+      ? `${delta} more pathogenic/likely pathogenic ClinVar variant${delta === 1 ? '' : 's'} fall inside B (${ca.clinvar} → ${cb.clinvar})`
+      : `${-delta} pathogenic/likely pathogenic ClinVar variant${delta === -1 ? '' : 's'} drop out of B (${ca.clinvar} → ${cb.clinvar})`)
+  } else if (ca.clinvar) {
+    parts.push(`both cover the same ${ca.clinvar} pathogenic/likely pathogenic ClinVar variants`)
+  }
+
+  const rank = b.gtex?.rank, gtexTotal = b.gtex?.gene_transcripts_in_gtex
+  if (rank && gtexTotal) {
+    const ordinal = rank === 1 ? 'the highest'
+      : rank === 2 ? 'the 2nd highest'
+      : rank === 3 ? 'the 3rd highest'
+      : `the ${rank}th highest`
+    parts.push(`B is ${ordinal} expressed of ${gtexTotal} transcripts GTEx reports for this gene`)
+  } else if (!b.gtex) {
+    parts.push(b.gtex_absent
+      ? `B is not quantified by GTEx (${b.gtex_absent.reason}), though ${b.gtex_absent.gene_transcripts_in_gtex} other transcripts of this gene are`
+      : 'B is not in GTEx')
+  }
+  return parts.join('; ') + '.'
 }
 
 export default function GenePage() {
@@ -115,30 +256,49 @@ export default function GenePage() {
   const { data: shard, loading, error } = useGeneShard(gene)
 
   const indexGene = useMemo(
-    () => index?.genes.find(g => g.gene === gene),
-    [index, gene])
+    () => index?.genes.find(g => g.gene === gene), [index, gene])
 
-  const { txA, txB, selected } = useMemo(() => {
-    if (!shard) return { txA: undefined, txB: undefined, selected: [] as TranscriptRecord[] }
+  const { txA, txB, ordered } = useMemo(() => {
+    if (!shard) return { txA: undefined, txB: undefined, ordered: [] as TranscriptRecord[] }
     const find = (key: string) => {
       const id = indexGene ? pickFor(indexGene, key) : ''
-      if (!id) return undefined
-      return shard.transcripts.find(t => t.base === baseId(id))
+      // Matched on the exact versioned id. Matching on the accession alone returns
+      // whichever assembly's record comes first, which for a gene like MYD88 is the
+      // wrong protein entirely.
+      return id ? shard.transcripts.find(t => sameTranscript(t.id, id)) : undefined
     }
     const a = find(listA), b = find(listB)
     const chosen = [a, b].filter(Boolean) as TranscriptRecord[]
-    const rest = shard.transcripts.filter(t => !chosen.includes(t))
-    return { txA: a, txB: b, selected: [...chosen, ...rest] }
+    return { txA: a, txB: b, ordered: [...chosen, ...shard.transcripts.filter(t => !chosen.includes(t))] }
   }, [shard, indexGene, listA, listB])
+
+  const hotspotRecords = shard?.annotations.hotspots ?? []
 
   if (loading) return <div className="flex-1 p-8 text-center text-gray-500">Loading {gene}…</div>
   if (error)   return <div className="flex-1 p-8 text-center text-red-600">Error: {error}</div>
   if (!shard)  return null
 
   const labelOf = (key: string) => index?.meta.lists.find(l => l.key === key)?.label ?? key
-  const findings = buildFindings(shard, indexGene, txA, txB)
+  const diff = indexGene && txA && txB ? pairDiff(indexGene, txA.id, txB.id) : null
+  const metrics = buildMetrics(shard, txA, txB, diff)
+  const summary = buildSummary(shard, txA, txB, diff)
   const highlight = new Set([txA?.base, txB?.base].filter(Boolean) as string[])
-  const audit = shard.audit
+  // Scoped to the two selected transcripts. HDAC7, for example, has a wrong-assembly
+  // transcript that only one isoform list names; showing it while comparing two other
+  // transcripts would be noise.
+  const allWarnings = warningsFor(shard.warnings ?? [], [txA?.id, txB?.id])
+  // Split: what changes between A and B, versus what is simply true of the source data.
+  const warnings: Warning[] = allWarnings.filter(w => !SOURCE_ANNOTATION_CODES.has(w.code))
+  const sourceNotes: Warning[] = allWarnings.filter(w => SOURCE_ANNOTATION_CODES.has(w.code))
+  // What actually changes between the two selected transcripts. Identical transcripts
+  // produce an empty list, which is why this is derived here rather than precomputed.
+  const changes = (txA && txB && indexGene)
+    ? annotationChanges(
+        indexGene.tx?.[stripMark(txA.id)], indexGene.tx?.[stripMark(txB.id)],
+        { a: indexGene.ok_pos?.[stripMark(txA.id)], b: indexGene.ok_pos?.[stripMark(txB.id)] },
+        { a: indexGene.hs_pos?.[stripMark(txA.id)], b: indexGene.hs_pos?.[stripMark(txB.id)] })
+    : []
+  const shifts = (shard.oncokb_shifts ?? []).filter(s => s.outcome !== 'preserved')
 
   return (
     <div className="flex-1 overflow-auto bg-gray-50">
@@ -162,34 +322,40 @@ export default function GenePage() {
           </div>
         </div>
 
-        <div className="grid gap-3 md:grid-cols-2">
-          {[{ t: txA, key: listA, tag: 'A' }, { t: txB, key: listB, tag: 'B' }].map(({ t, key, tag }) => (
-            <div key={tag} className="rounded border bg-white p-3">
-              <div className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-                {tag} · {labelOf(key)}
-              </div>
-              {t ? (
-                <>
-                  <div className="mt-1"><TxBadge t={t} /></div>
-                  <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-gray-700">
-                    <div><dt className="inline text-gray-500">Protein: </dt><dd className="inline">{t.protein_length ?? '—'} aa</dd></div>
-                    <div><dt className="inline text-gray-500">Exons: </dt><dd className="inline">{t.exon_count || '—'}</dd></div>
-                    <div><dt className="inline text-gray-500">5′ UTR: </dt><dd className="inline">{t.utr5_length || '—'} bp</dd></div>
-                    <div><dt className="inline text-gray-500">3′ UTR: </dt><dd className="inline">{t.utr3_length || '—'} bp</dd></div>
-                    <div><dt className="inline text-gray-500">CDS: </dt><dd className="inline">{t.cds_length || '—'} bp</dd></div>
-                    <div><dt className="inline text-gray-500">Codons: </dt><dd className="inline">{t.codon_count || '—'}</dd></div>
-                    <div><dt className="inline text-gray-500">GTEx mean: </dt><dd className="inline">{t.gtex ? `${t.gtex.mean.toFixed(2)} TPM` : 'not in GTEx'}</dd></div>
-                    <div><dt className="inline text-gray-500">Baitset: </dt><dd className="inline">{t.baitset_fraction ? `${(parseFloat(t.baitset_fraction) * 100).toFixed(1)}%` : '—'}</dd></div>
-                  </dl>
-                </>
-              ) : (
-                <p className="mt-2 text-sm text-gray-500">No transcript in this list.</p>
-              )}
-            </div>
-          ))}
-        </div>
+        {/* ---------- Summary ---------- */}
+        <section className="rounded border bg-white p-3">
+          <h2 className="text-sm font-semibold text-gray-800">Summary</h2>
+          <p className="mt-1 rounded border-l-4 border-blue-500 bg-blue-50 px-3 py-2 text-sm font-medium text-gray-900 leading-relaxed">
+            {summary}
+          </p>
 
-        {shard.note && (
+          <table className="mt-3 w-full text-xs">
+            <thead>
+              <tr className="border-b text-left text-gray-600">
+                <th className="py-1 pr-3 font-medium">Metric</th>
+                <th className="py-1 pr-3 font-medium">
+                  A · {labelOf(listA)}
+                  {txA && <span className="ml-1 font-mono font-normal text-gray-500">{stripMark(txA.id)}</span>}
+                </th>
+                <th className="py-1 pr-3 font-medium">
+                  B · {labelOf(listB)}
+                  {txB && <span className="ml-1 font-mono font-normal text-gray-500">{stripMark(txB.id)}</span>}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {metrics.map(m => (
+                <tr key={m.label} className={`border-b last:border-0 ${m.differs ? 'bg-amber-50' : ''}`}>
+                  <td className="py-1 pr-3 text-gray-700">{m.label}</td>
+                  <td className={`py-1 pr-3 tabular-nums ${m.differs ? 'font-semibold text-amber-900' : ''}`}>{m.a}</td>
+                  <td className={`py-1 pr-3 tabular-nums ${m.differs ? 'font-semibold text-amber-900' : ''}`}>{m.b}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+
+        {shard.note && (listA === 'mskcc_isoform_grch38' || listB === 'mskcc_isoform_grch38') && (
           <div className="rounded border border-emerald-300 bg-emerald-50 p-3">
             <div className="text-xs font-semibold uppercase tracking-wide text-emerald-800">
               Curated note — isoform_overrides_at_mskcc_grch38
@@ -198,55 +364,104 @@ export default function GenePage() {
           </div>
         )}
 
-        {shard.warnings?.length > 0 && (
-          <div>
-            <h2 className="mb-2 text-sm font-semibold text-gray-800">Cautions</h2>
-            <ul className="space-y-1.5">
-              {shard.warnings.map((w, i) => (
-                <li key={i} className={`rounded border px-3 py-2 text-sm ${WARNING_STYLE[w.level]}`}>
+        {/* ---------- Cautions ---------- */}
+        {(warnings.length > 0 || changes.length > 0) && (
+          <section className="rounded border bg-white p-3">
+            <h2 className="text-sm font-semibold text-gray-800">Annotation changes</h2>
+            <ul className="mt-2 space-y-2">
+              {changes.map(c => (
+                <li key={c.code} className="rounded border border-gray-200 px-3 py-2 text-sm text-gray-800">
+                  <span className="font-medium">{c.label}:</span> {c.text}
+                  {(c.code === 'oncokb_shift' || c.code === 'oncokb_loss') && (
+                    <PositionTable
+                      title="OncoKB variant"
+                      rows={shard.annotations.oncokb.map(v => ({
+                        name: v.protein_change || v.alteration,
+                        extra: v.oncogenicity || v.effect || '',
+                        a: txA ? v.placed?.[txA.id] ?? null : null,
+                        b: txB ? v.placed?.[txB.id] ?? null : null,
+                      }))}
+                      labelA={txA ? stripMark(txA.id) : 'A'}
+                      labelB={txB ? stripMark(txB.id) : 'B'}
+                      extraHeader="Oncogenicity"
+                    />
+                  )}
+                  {(c.code === 'hotspot_shift' || c.code === 'hotspot_loss') && (
+                    <PositionTable
+                      title="Cancer hotspot"
+                      rows={hotspotRecords.map(h => ({
+                        name: h.residue,
+                        extra: h.total_count ? `${h.total_count} tumours` : '',
+                        a: txA ? h.placed?.[txA.id] ?? null : null,
+                        b: txB ? h.placed?.[txB.id] ?? null : null,
+                      }))}
+                      labelA={txA ? stripMark(txA.id) : 'A'}
+                      labelB={txB ? stripMark(txB.id) : 'B'}
+                      extraHeader="Tumours"
+                    />
+                  )}
+                </li>
+              ))}
+              {warnings.map((w, i) => (
+                <li key={i} className="rounded border border-gray-200 px-3 py-2 text-sm text-gray-800">
+                  {w.text}
+                  {w.code === 'oncokb_position_shift' && shifts.length > 0 && (
+                    <div className="mt-2 max-h-72 overflow-auto rounded border border-gray-200">
+                      <table className="w-full text-xs">
+                        <thead className="sticky top-0 bg-gray-50 text-left text-gray-600">
+                          <tr>
+                            <th className="px-2 py-1 font-medium">Variant</th>
+                            <th className="px-2 py-1 font-medium">OncoKB position</th>
+                            <th className="px-2 py-1 font-medium">New position</th>
+                            <th className="px-2 py-1 font-medium">Oncogenicity</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {shifts.map((s, j) => (
+                            <tr key={j} className="border-t border-gray-100">
+                              <td className="px-2 py-1 font-mono">{s.change}</td>
+                              <td className="px-2 py-1 tabular-nums">{s.from}</td>
+                              <td className="px-2 py-1 tabular-nums font-semibold">
+                                {s.to || <span className="text-red-600">lost</span>}
+                              </td>
+                              <td className="px-2 py-1 text-gray-600">{s.oncogenicity || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {sourceNotes.length > 0 && (
+          <section className="rounded border bg-white p-3">
+            <h2 className="text-sm font-semibold text-gray-800">
+              Notes on the source annotation
+            </h2>
+            <p className="mt-0.5 text-xs text-gray-500">
+              True of the underlying data regardless of which transcripts are compared.
+            </p>
+            <ul className="mt-2 space-y-1.5">
+              {sourceNotes.map((w, i) => (
+                <li key={i} className="rounded border border-gray-200 px-3 py-2 text-sm text-gray-700">
                   {w.text}
                 </li>
               ))}
             </ul>
-          </div>
+          </section>
         )}
 
-        <div>
-          <h2 className="mb-2 text-sm font-semibold text-gray-800">What to look at</h2>
-          <ul className="space-y-1.5">
-            {findings.map((f, i) => (
-              <li key={i} className={`rounded border px-3 py-2 text-sm ${TONE_STYLE[f.tone]}`}>
-                {f.text}
-              </li>
-            ))}
-          </ul>
-        </div>
+        <SequenceCompare
+          transcripts={ordered}
+          initialA={txA?.id}
+          initialB={txB?.id}
+        />
 
-        {audit && audit.rule && (
-          <div className="rounded border bg-white p-3">
-            <h2 className="text-sm font-semibold text-gray-800">
-              Why the MSKCC GRCh38 canonical transcript won
-            </h2>
-            <p className="mt-1 text-sm text-gray-700">
-              Rule applied: <span className="font-medium">{audit.rule}</span>
-              {!shard.note && (
-                <span className="ml-1 rounded bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-600">
-                  derived, not curated
-                </span>
-              )}
-            </p>
-            <dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-1 text-xs text-gray-700 sm:grid-cols-3">
-              <div><dt className="inline text-gray-500">Pick: </dt><dd className="inline font-mono">{audit.picked_enst || '—'}</dd></div>
-              <div><dt className="inline text-gray-500">MANE Select: </dt><dd className="inline font-mono">{audit.mane_select_enst || 'none'}</dd></div>
-              <div><dt className="inline text-gray-500">Annotated positions: </dt><dd className="inline">{audit.annotated_positions}</dd></div>
-              <div><dt className="inline text-gray-500">Pick preserves/shifts/loses: </dt><dd className="inline">{audit.pick_positions_preserved}/{audit.pick_positions_shifted}/{audit.pick_positions_lost}</dd></div>
-              <div><dt className="inline text-gray-500">MANE preserves/shifts/loses: </dt><dd className="inline">{audit.mane_positions_preserved}/{audit.mane_positions_shifted}/{audit.mane_positions_lost}</dd></div>
-              <div><dt className="inline text-gray-500">Pick vs clinical diff: </dt><dd className="inline">{audit.pick_vs_clinical_diff || '—'}</dd></div>
-            </dl>
-          </div>
-        )}
-
-        <GeneBrowser shard={shard} transcripts={selected} highlight={highlight} />
+        <GeneBrowser shard={shard} transcripts={ordered} highlight={highlight} />
 
         <details className="rounded border bg-white p-3">
           <summary className="cursor-pointer text-sm font-semibold text-gray-800">
@@ -256,24 +471,20 @@ export default function GenePage() {
             <thead className="border-b text-left text-gray-600">
               <tr>
                 <th className="py-1 pr-3">Transcript</th>
-                <th className="py-1 pr-3">Assembly</th>
                 <th className="py-1 pr-3">Lists</th>
                 <th className="py-1 pr-3">Protein</th>
                 <th className="py-1 pr-3">Exons</th>
                 <th className="py-1 pr-3">GTEx mean</th>
-                <th className="py-1 pr-3">Baitset</th>
               </tr>
             </thead>
             <tbody>
               {shard.transcripts.map(t => (
                 <tr key={`${t.base}-${t.assembly}`} className="border-b last:border-0">
                   <td className="py-1 pr-3"><TxBadge t={t} /></td>
-                  <td className="py-1 pr-3">{t.assembly}</td>
                   <td className="py-1 pr-3 text-gray-600">{t.lists.map(labelOf).join(', ')}</td>
                   <td className="py-1 pr-3">{t.protein_length ?? '—'}</td>
                   <td className="py-1 pr-3">{t.exon_count || '—'}</td>
                   <td className="py-1 pr-3">{t.gtex ? t.gtex.mean.toFixed(2) : '—'}</td>
-                  <td className="py-1 pr-3">{t.baitset_fraction ? `${(parseFloat(t.baitset_fraction) * 100).toFixed(0)}%` : '—'}</td>
                 </tr>
               ))}
             </tbody>

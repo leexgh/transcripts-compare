@@ -72,15 +72,10 @@ def read_tsv(path, required=True):
 
 
 def load_proteins(name, id_col):
-    seqs = {}
-    path = os.path.join(OUT_DIR, name)
-    if not os.path.exists(path):
-        print(f"  [WARN] missing {path}", file=sys.stderr)
-        return seqs
-    with open(path, encoding="utf-8") as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
-            seqs[row[id_col].split(".")[0]] = row["protein_sequence"] or ""
-    return seqs
+    """Version-aware; see lib_ids.ProteinIndex."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from lib_ids import load_protein_index
+    return load_protein_index(os.path.join(OUT_DIR, name), id_col)
 
 
 def position_map(a, b):
@@ -130,13 +125,15 @@ def main():
     summary_rows = read_tsv(ANNOTATION_SUMMARY, required=False)
     gtex_rows = read_tsv(GTEX, required=False)
 
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from lib_ids import load_refseq_protein_index
     enst38 = load_proteins("ensembl_transcripts_grch38.tsv", "ensembl_transcript_id")
-    nm37 = load_proteins("refseq_transcripts_grch37.tsv", "refseq_transcript_id")
+    nm37 = load_refseq_protein_index(OUT_DIR, "GRCh37")
 
     mane_by_gene = defaultdict(dict)
     for r in mane_rows:
         status = "select" if r["MANE_status"] == "MANE Select" else "plus_clinical"
-        mane_by_gene[r["current_gene_symbol"]][status] = r["Ensembl_nuc"].split(".")[0]
+        mane_by_gene[r["current_gene_symbol"]][status] = r["Ensembl_nuc"]
 
     model_by_base = {r["transcript_base"]: r for r in models if r["source"] == "ensembl"}
     summary_by_base = {r["transcript_base"]: r for r in summary_rows
@@ -160,14 +157,14 @@ def main():
     rows, verdicts = [], defaultdict(int)
     for ov in overrides:
         gene = ov["current_gene_symbol"]
-        pick = ov["enst_id"].split(".")[0]
+        pick = ov["enst_id"]          # keep the version: sequences are keyed on it
         mane_select = mane_by_gene.get(gene, {}).get("select", "")
         mane_plus = mane_by_gene.get(gene, {}).get("plus_clinical", "")
 
         clinical_nm = ""
         if gene in panel:
             clinical_nm = (panel[gene].get("clinical_refseq") or "").rstrip("*!")
-        clinical_protein = nm37.get(clinical_nm.split(".")[0], "")
+        clinical_protein = nm37.get(clinical_nm, "")
         pick_protein = enst38.get(pick, "")
         mane_protein = enst38.get(mane_select, "")
 
@@ -179,13 +176,14 @@ def main():
         mane_pres, mane_shift, mane_lost = compare_positions(
             clinical_protein, mane_protein, positions) if clinical_protein else (0, 0, 0)
 
-        pick_model = model_by_base.get(pick, {})
-        mane_model = model_by_base.get(mane_select, {})
-        pick_sum = summary_by_base.get(pick, {})
-        mane_sum = summary_by_base.get(mane_select, {})
+        # Model and summary tables are keyed by accession; only sequences need versions.
+        pick_model = model_by_base.get(pick.split(".")[0], {})
+        mane_model = model_by_base.get(mane_select.split(".")[0], {})
+        pick_sum = summary_by_base.get(pick.split(".")[0], {})
+        mane_sum = summary_by_base.get(mane_select.split(".")[0], {})
 
-        is_mane = pick and pick == mane_select
-        is_mane_plus = pick and pick == mane_plus
+        is_mane = bool(pick) and pick.split(".")[0] == mane_select.split(".")[0]
+        is_mane_plus = bool(pick) and pick.split(".")[0] == mane_plus.split(".")[0]
         diff_vs_clinical = protein_diff_count(pick_protein, clinical_protein)
         mane_diff_vs_clinical = protein_diff_count(mane_protein, clinical_protein)
 
@@ -224,8 +222,9 @@ def main():
             elif (pick_protein and mane_protein
                   and len(pick_protein) > len(mane_protein)):
                 verdict, rule = "explained", "6 longer than MANE"
-            elif (gtex_by_base.get(pick, 0) > gtex_by_base.get(mane_select, 0)
-                  and gtex_by_base.get(pick, 0) > 0):
+            elif (gtex_by_base.get(pick.split(".")[0], 0)
+                  > gtex_by_base.get(mane_select.split(".")[0], 0)
+                  and gtex_by_base.get(pick.split(".")[0], 0) > 0):
                 verdict, rule = "explained", "7 higher GTEx expression"
             elif not mane_select:
                 verdict, rule = "explained", "no MANE transcript exists"
@@ -235,7 +234,7 @@ def main():
 
         rows.append({
             "gene": gene, "hgnc_id": ov["hgnc_id"],
-            "picked_enst": ov["enst_id"], "picked_refseq": ov["refseq_id"],
+            "picked_enst": pick, "picked_refseq": ov["refseq_id"],
             "mane_select_enst": mane_select, "mane_plus_clinical_enst": mane_plus,
             "pick_is_mane_select": "TRUE" if is_mane else "FALSE",
             "pick_is_mane_plus_clinical": "TRUE" if is_mane_plus else "FALSE",
@@ -259,8 +258,8 @@ def main():
                 pick_sum.get("baitset_padded_covered_fraction", ""),
             "mane_baitset_covered_fraction":
                 mane_sum.get("baitset_padded_covered_fraction", ""),
-            "pick_gtex_mean_tpm": gtex_by_base.get(pick, ""),
-            "mane_gtex_mean_tpm": gtex_by_base.get(mane_select, ""),
+            "pick_gtex_mean_tpm": gtex_by_base.get(pick.split(".")[0], ""),
+            "mane_gtex_mean_tpm": gtex_by_base.get(mane_select.split(".")[0], ""),
             "pick_exon_count": pick_model.get("exon_count", ""),
             "mane_exon_count": mane_model.get("exon_count", ""),
             "has_curation_note": "TRUE" if (ov.get("note") or "").strip() else "FALSE",

@@ -34,7 +34,7 @@ Shared helpers: `scripts/lib_ids.py` (transcript id parsing and version completi
 | RefSeq GRCh38 | GCF_000001405.40 (p14) |
 | HGNC | hgnc_complete_set_oct_07_2025.txt |
 | OncoKB | v7.7 |
-| GTEx | gtex_v10 (GENCODE v39 ≈ Ensembl 105) |
+| GTEx | gtex_v11 (GENCODE v47 ≈ Ensembl 113), falling back to v10 then v8 |
 
 ## Version-completion marks
 

@@ -486,7 +486,17 @@ def parse_refseq_gff(gff_paths, target_entrez_ids: Set[str]):
     Strategy:
       - Pass 1: collect all mRNA rows → rna_id_to_nm: {rna_feature_id -> (nm_versioned, entrez_id)}
       - Pass 2: collect all CDS rows → parent_rna_id_to_np: {parent_rna_id -> np_versioned}
-      - Combine: for each entrez_id, union (nm, np) pairs
+      - Combine: resolve each NM to ONE NP, from the highest-priority release that has it
+
+    The NM → NP pairing is resolved per release, not unioned across releases. RefSeq does
+    not version NM and NP in lockstep, so the same NM version is paired with different NP
+    versions in different releases: ERN2's NM_033266.3 is paired with NP_150296.3 in
+    GRCh37.p10 but NP_150296.4 in GRCh38.p12, and only the latter (926 aa) matches the
+    GenBank record for NM_033266.3 -- the former is 974 aa. Unioning the pairs let an NM
+    pick up a stale NP from an older release, which produced 14 transcripts whose GRCh37
+    protein disagreed with GRCh38 (GRCh38 was right in all 14) and 8 NMs emitted on more
+    than one row with different sequences. Earlier paths win, matching the priority the
+    caller already applies to the protein FASTAs.
 
     Handles both:
       .gff  format: Name=NM_xxx.v; Dbxref=GeneID:NNN,...
@@ -494,6 +504,9 @@ def parse_refseq_gff(gff_paths, target_entrez_ids: Set[str]):
     """
     # entrez_id -> set of (nm_versioned, np_versioned or "")
     result: Dict[str, Set[Tuple[str, str]]] = defaultdict(set)
+    # nm_versioned -> (entrez, np). First release that provides the NM wins.
+    chosen: Dict[str, Tuple[str, str]] = {}
+    multi_np: List[Tuple[str, List[str]]] = []
 
     for gff_path in gff_paths:
         print(f"    Parsing: {os.path.basename(gff_path)} ...")
@@ -555,32 +568,28 @@ def parse_refseq_gff(gff_paths, target_entrez_ids: Set[str]):
                 if parent:
                     parent_to_nps[parent].add(protein_id)
 
-        # Combine: for each known mRNA feature ID, merge NPs via parent lookup
-        # Avoid duplicate (nm, np) from multiple feature_id aliases
-        added: Set[Tuple[str, str, str]] = set()  # (entrez, nm, np)
+        # Resolve this release's NM -> NP, then let it fill only NMs not already decided
+        # by an earlier (higher priority) release.
+        per_release: Dict[str, Set[str]] = defaultdict(set)
         for fid, nm_versioned in feature_id_to_nm.items():
+            per_release[nm_versioned] |= parent_to_nps.get(fid, set())
+
+        for nm_versioned, nps in per_release.items():
+            if nm_versioned in chosen:
+                continue
             entrez = nm_to_entrez.get(nm_versioned, "")
             if not entrez:
                 continue
-            nps = parent_to_nps.get(fid, set())
-            if nps:
-                for np in nps:
-                    key = (entrez, nm_versioned, np)
-                    if key not in added:
-                        result[entrez].add((nm_versioned, np))
-                        added.add(key)
-            else:
-                key = (entrez, nm_versioned, "")
-                if key not in added:
-                    result[entrez].add((nm_versioned, ""))
-                    added.add(key)
+            if len(nps) > 1:
+                multi_np.append((nm_versioned, sorted(nps)))
+            chosen[nm_versioned] = (entrez, sorted(nps)[0] if nps else "")
 
-    # Post-process: for each NM, if both (nm, "") and (nm, np) exist, drop the empty one
-    for entrez in result:
-        pairs = result[entrez]
-        nms_with_np = {nm for nm, np in pairs if np}
-        result[entrez] = {(nm, np) for nm, np in pairs if np or nm not in nms_with_np}
+    for nm_versioned, (entrez, np) in chosen.items():
+        result[entrez].add((nm_versioned, np))
 
+    if multi_np:
+        print(f"    [note] {len(multi_np)} transcripts had more than one protein in a "
+              f"single release; took the first: {multi_np[:3]}")
     return result
 
 

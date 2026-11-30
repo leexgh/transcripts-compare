@@ -8,8 +8,9 @@ dist/
 files/input/
 files/output/
 
-# Derived app bundle (rebuild with scripts/build_app_data.py)
-public/data/v2/
+# The app bundle under public/data/v2/ IS tracked: the GitHub Pages workflow builds from
+# main and only copies what the repo contains, so the deployed site needs it. Rebuild it
+# with scripts/build_app_data.py.
 
 # Derived data: all of it rebuilds from files/ via scripts/ (see docs/PIPELINE.md)
 files/harmonized/
