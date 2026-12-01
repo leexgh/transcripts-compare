@@ -5,7 +5,7 @@ import GeneBrowser from './GeneBrowser'
 import SequenceCompare from './SequenceCompare'
 import {
   pickFor, pairDiff, stripMark, versionMark, sameTranscript, maneLabel, markTooltip,
-  WARNING_STYLE, exonsOn38, cdsOn38, warningsFor, annotationChanges,
+  WARNING_STYLE, exonsOn38, cdsOn38, warningsFor, annotationChanges, comparePlacements,
   SOURCE_ANNOTATION_CODES,
   type TranscriptRecord, type GeneShard, type IndexGene, type Warning,
 } from '../lib/visualizer'
@@ -66,6 +66,8 @@ function annotationsIn(shard: GeneShard, t: TranscriptRecord | undefined) {
   return { clinvar, oncokb, hotspots, germline }
 }
 
+type Movement = { preserved: number; shifted: number; lost: number; total: number }
+
 interface Metric {
   label: string
   a:     string | number
@@ -75,15 +77,9 @@ interface Metric {
 
 function buildMetrics(
   shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
-  diff: number | null,
+  diff: number | null, moves: { ok: Movement; hs: Movement },
 ): Metric[] {
   const ca = annotationsIn(shard, a), cb = annotationsIn(shard, b)
-  const pos = (t: TranscriptRecord | undefined,
-               key: 'oncokb_positions' | 'hotspots_positions',
-               field: 'shifted' | 'lost') => {
-    const o = t?.[key]
-    return o && o.total ? o[field] : '—'
-  }
   const v = (t: TranscriptRecord | undefined, key: keyof TranscriptRecord) =>
     t ? (t[key] ?? '—') as string | number : '—'
   const rows: Metric[] = [
@@ -95,15 +91,7 @@ function buildMetrics(
     { label: "5′ UTR length (bp)", a: v(a, 'utr5_length'), b: v(b, 'utr5_length'), differs: false },
     { label: "3′ UTR length (bp)", a: v(a, 'utr3_length'), b: v(b, 'utr3_length'), differs: false },
     { label: 'OncoKB variants on transcript', a: ca.oncokb, b: cb.oncokb, differs: false },
-    { label: 'OncoKB positions shifted', a: pos(a, 'oncokb_positions', 'shifted'),
-      b: pos(b, 'oncokb_positions', 'shifted'), differs: false },
-    { label: 'OncoKB positions lost', a: pos(a, 'oncokb_positions', 'lost'),
-      b: pos(b, 'oncokb_positions', 'lost'), differs: false },
     { label: 'Cancer hotspots on transcript', a: ca.hotspots, b: cb.hotspots, differs: false },
-    { label: 'Hotspot positions shifted', a: pos(a, 'hotspots_positions', 'shifted'),
-      b: pos(b, 'hotspots_positions', 'shifted'), differs: false },
-    { label: 'Hotspot positions lost', a: pos(a, 'hotspots_positions', 'lost'),
-      b: pos(b, 'hotspots_positions', 'lost'), differs: false },
     { label: 'ClinVar P/LP in exons', a: ca.clinvar, b: cb.clinvar, differs: false },
     { label: 'Germline intronic in span', a: ca.germline, b: cb.germline, differs: false },
     { label: 'GTEx expression', a: gtexLabel(a), b: gtexLabel(b), differs: false },
@@ -112,6 +100,20 @@ function buildMetrics(
     if (row.label === 'Protein differences') continue
     row.differs = row.a !== '—' && row.b !== '—' && String(row.a) !== String(row.b)
   }
+  // Movement is a property of the A -> B switch, not of either transcript, so both
+  // columns carry the same phrase. Reading each transcript's own profile here was what
+  // let the summary and this table disagree: A and B measure against the annotation's
+  // curation frame, which is a different question from "what changes between them".
+  const movement = (m: Movement) =>
+    m.total === 0 ? '—'
+      : m.shifted || m.lost
+        ? [m.shifted ? `${m.shifted} shift` : '', m.lost ? `${m.lost} lost` : '']
+            .filter(Boolean).join(', ') + ` of ${m.total}`
+        : `all ${m.total} unchanged`
+  rows.push({ label: 'OncoKB variants moved (A → B)', a: movement(moves.ok),
+              b: movement(moves.ok), differs: moves.ok.shifted + moves.ok.lost > 0 })
+  rows.push({ label: 'Cancer hotspots moved (A → B)', a: movement(moves.hs),
+              b: movement(moves.hs), differs: moves.hs.shifted + moves.hs.lost > 0 })
   return rows
 }
 
@@ -158,18 +160,7 @@ function PositionTable({ title, rows, labelA, labelB, extraHeader }: {
 /** GTEx as a rank within the gene, which is what the comparison actually turns on. */
 function gtexLabel(t: TranscriptRecord | undefined): string {
   if (!t) return '—'
-  if (!t.gtex) {
-    const a = t.gtex_absent
-    if (!a) return 'not in GTEx'
-    const near = a.nearest
-      ? ` Closest quantified transcript is ${a.nearest.base} (${a.nearest.aa} aa, `
-        + `${a.nearest.aa_delta} aa apart), ranked ${a.nearest.rank} of `
-        + `${a.gene_transcripts_in_gtex}.`
-      : ''
-    return `Not quantified — ${a.reason}. GTEx does report `
-      + `${a.gene_transcripts_in_gtex} other transcripts for this gene `
-      + `(top ${a.gene_top_mean.toFixed(2)} TPM).${near}`
-  }
+  if (!t.gtex) return 'Not quantified'
   const { mean, rank, gene_transcripts_in_gtex, gene_top_mean } = t.gtex
   if (!rank) return `${mean.toFixed(2)} TPM`
   const ordinal = rank === 1 ? 'highest'
@@ -185,7 +176,7 @@ function gtexLabel(t: TranscriptRecord | undefined): string {
 /** One short paragraph: what changes going from A to B. */
 function buildSummary(
   shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
-  diff: number | null,
+  diff: number | null, moves: { ok: Movement; hs: Movement },
 ): string {
   if (!a || !b) return 'Only one of the two lists has a transcript for this gene, so there is nothing to compare.'
   if (sameTranscript(a.id, b.id)) return 'Both lists choose the same transcript — nothing changes.'
@@ -197,23 +188,16 @@ function buildSummary(
       ? `The proteins differ at ${diff} residue${diff === 1 ? '' : 's'}`
       : 'The proteins could not be compared')
 
-  const shifts = shard.oncokb_shifts ?? []
-  const moved = shifts.filter(s => s.outcome === 'shifted').length
-  const lost = shifts.filter(s => s.outcome === 'lost').length
-  const total = shard.annotations.oncokb.length
-  if (total) {
-    if (lost) parts.push(`${lost} of ${total} OncoKB variants are lost and ${moved} shift position`)
-    else if (moved) parts.push(`${moved} of ${total} OncoKB variants shift position, none are lost`)
-    else parts.push(`all ${total} OncoKB variants stay at the same position`)
+  const describe = (m: Movement, noun: string) => {
+    if (!m.total) return ''
+    if (m.lost) return `${m.lost} of ${m.total} ${noun} have no counterpart on B`
+      + (m.shifted ? ` and ${m.shifted} more shift position` : '')
+    if (m.shifted) return `${m.shifted} of ${m.total} ${noun} shift position, none are lost`
+    return `all ${m.total} ${noun} stay at the same position`
   }
-  const hs = b.hotspots_positions
-  if (hs?.total) {
-    const moved = hs.shifted, gone = hs.lost
-    parts.push(gone
-      ? `${gone} of ${hs.total} cancer hotspot positions are lost and ${moved} shift`
-      : moved
-        ? `${moved} of ${hs.total} cancer hotspot positions shift, none are lost`
-        : `all ${hs.total} cancer hotspot positions stay put`)
+  for (const text of [describe(moves.ok, 'OncoKB variants'),
+                      describe(moves.hs, 'cancer hotspots')]) {
+    if (text) parts.push(text)
   }
   if (a.exon_count !== b.exon_count) {
     parts.push(`exon count goes from ${a.exon_count} to ${b.exon_count}`)
@@ -239,9 +223,7 @@ function buildSummary(
       : `the ${rank}th highest`
     parts.push(`B is ${ordinal} expressed of ${gtexTotal} transcripts GTEx reports for this gene`)
   } else if (!b.gtex) {
-    parts.push(b.gtex_absent
-      ? `B is not quantified by GTEx (${b.gtex_absent.reason}), though ${b.gtex_absent.gene_transcripts_in_gtex} other transcripts of this gene are`
-      : 'B is not in GTEx')
+    parts.push('B is not quantified by GTEx')
   }
   return parts.join('; ') + '.'
 }
@@ -280,8 +262,14 @@ export default function GenePage() {
 
   const labelOf = (key: string) => index?.meta.lists.find(l => l.key === key)?.label ?? key
   const diff = indexGene && txA && txB ? pairDiff(indexGene, txA.id, txB.id) : null
-  const metrics = buildMetrics(shard, txA, txB, diff)
-  const summary = buildSummary(shard, txA, txB, diff)
+  const moves = {
+    ok: comparePlacements(indexGene?.ok_pos?.[stripMark(txA?.id ?? '')],
+                          indexGene?.ok_pos?.[stripMark(txB?.id ?? '')]),
+    hs: comparePlacements(indexGene?.hs_pos?.[stripMark(txA?.id ?? '')],
+                          indexGene?.hs_pos?.[stripMark(txB?.id ?? '')]),
+  }
+  const metrics = buildMetrics(shard, txA, txB, diff, moves)
+  const summary = buildSummary(shard, txA, txB, diff, moves)
   const highlight = new Set([txA?.base, txB?.base].filter(Boolean) as string[])
   // Scoped to the two selected transcripts. HDAC7, for example, has a wrong-assembly
   // transcript that only one isoform list names; showing it while comparing two other
