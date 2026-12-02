@@ -158,59 +158,55 @@ export interface AnnotationChange {
        | 'clinvar_loss' | 'clinvar_gain'
   label: string
   text:  string
-  count: number
+  /** Omitted for the OncoKB and hotspot tags: the tag says whether A or B needs new
+   *  numbers, and a single count cannot describe two transcripts at once. */
+  count?: number
 }
 
 /**
- * What actually changes between two transcripts, derived from their own position
- * profiles rather than from any fixed reference comparison.
+ * What a reader should look at for this pair of transcripts.
  *
- * Each transcript carries [preserved, shifted, lost] measured against the clinical GRCh37
- * protein. Going from A to B, a position "moves" when the two profiles disagree about it,
- * so identical transcripts produce nothing at all — which is the point: a precomputed
- * gene-level warning fired even when both lists chose the same transcript.
+ * Each transcript carries [preserved, shifted, lost] measured against the GRCh37 curated
+ * location, so the OncoKB and hotspot tags ask of EACH side "does this transcript need
+ * new position numbers?" rather than comparing A against B. A tag therefore carries no
+ * single count -- it names which side or sides are affected.
  */
-/**
- * Compare one annotation's codon on A against its codon on B.
- *
- * Each annotation is anchored once on the transcript it was curated against and then
- * placed on every transcript of the gene, so this is a direct A -> B question and works
- * across assemblies: a protein alignment does not depend on the genome build. 0 means the
- * annotation has no counterpart on that transcript.
- */
-export function comparePlacements(a: number[] | undefined, b: number[] | undefined) {
-  if (!a || !b) return { preserved: 0, shifted: 0, lost: 0, gained: 0, total: 0 }
-  let preserved = 0, shifted = 0, lost = 0, gained = 0
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    if (a[i] && b[i]) (a[i] === b[i] ? preserved++ : shifted++)
-    else if (a[i] && !b[i]) lost++
-    else if (!a[i] && b[i]) gained++
-  }
-  return { preserved, shifted, lost, gained, total: Math.min(a.length, b.length) }
-}
-
 export function annotationChanges(
   a: { ok: number[]; hs: number[]; cv: number } | undefined,
   b: { ok: number[]; hs: number[]; cv: number } | undefined,
-  okPos?: { a?: number[]; b?: number[] },
-  hsPos?: { a?: number[]; b?: number[] },
 ): AnnotationChange[] {
   if (!a || !b) return []
   const out: AnnotationChange[] = []
+
+  // OncoKB and hotspot tags flag EITHER transcript needing new position numbers against
+  // the GRCh37 curated location. Not a single A -> B count: each transcript has its own
+  // answer against that baseline, and the two can differ.
+  const [, aShift = 0, aLost = 0] = a.ok, [, bShift = 0, bLost = 0] = b.ok
+  const [, aHsShift = 0, aHsLost = 0] = a.hs, [, bHsShift = 0, bHsLost = 0] = b.hs
+  const sides = (onA: number, onB: number) =>
+    onA && onB ? 'A and B' : onA ? 'A' : 'B'
+  const flag = (
+    code: AnnotationChange['code'], label: string,
+    onA: number, onB: number, noun: string, verb: string,
+  ) => {
+    if (!onA && !onB) return
+    out.push({ code, label,
+               text: `${noun} ${verb} on ${sides(onA, onB)}` })
+  }
+  flag('oncokb_shift', 'OncoKB shift', aShift, bShift,
+       'OncoKB variants', 'need a different position number from the GRCh37 location')
+  flag('oncokb_loss', 'OncoKB lost', aLost, bLost,
+       'OncoKB variants', 'have no position at all')
+  flag('hotspot_shift', 'Hotspot shift', aHsShift, bHsShift,
+       'Cancer hotspots', 'need a different position number from the GRCh37 location')
+  flag('hotspot_loss', 'Hotspot lost', aHsLost, bHsLost,
+       'Cancer hotspots', 'have no position at all')
+
+  // ClinVar is a count of variants inside each transcript's exons, so a delta between A
+  // and B is the whole story and the number is worth showing.
   const add = (
     code: AnnotationChange['code'], label: string, count: number, text: string,
   ) => { if (count > 0) out.push({ code, label, text, count }) }
-
-  const ok = comparePlacements(okPos?.a, okPos?.b)
-  const hs = comparePlacements(hsPos?.a, hsPos?.b)
-  add('oncokb_shift', 'OncoKB shift', ok.shifted,
-      `${ok.shifted} of ${ok.total} OncoKB variant(s) sit at a different codon on B`)
-  add('oncokb_loss', 'OncoKB lost', ok.lost,
-      `${ok.lost} of ${ok.total} OncoKB variant(s) have no counterpart on B`)
-  add('hotspot_shift', 'Hotspot shift', hs.shifted,
-      `${hs.shifted} of ${hs.total} cancer hotspot(s) sit at a different codon on B`)
-  add('hotspot_loss', 'Hotspot lost', hs.lost,
-      `${hs.lost} of ${hs.total} cancer hotspot(s) have no counterpart on B`)
   add('clinvar_loss', 'ClinVar loss', Math.max(0, a.cv - b.cv),
       `${Math.max(0, a.cv - b.cv)} fewer pathogenic/likely pathogenic ClinVar variant(s) fall in B's coding exons (${a.cv} → ${b.cv})`)
   add('clinvar_gain', 'ClinVar gain', Math.max(0, b.cv - a.cv),
@@ -288,9 +284,7 @@ export interface IndexGene {
    *  ok / hs are [preserved, shifted, lost]; cv is pathogenic+LP ClinVar in coding exons. */
   tx:              Record<string, { ok: number[]; hs: number[]; cv: number }>
   /** transcript id -> codon of each hotspot on that transcript (0 = not present) */
-  hs_pos:          Record<string, number[]>
   /** transcript id -> codon of each OncoKB variant on that transcript (0 = not present) */
-  ok_pos:          Record<string, number[]>
   pairs:           Record<string, number>
 }
 

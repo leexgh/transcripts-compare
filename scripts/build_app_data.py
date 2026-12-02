@@ -975,18 +975,16 @@ def main():
 
         map_cache = {}
 
-        # Where each annotation lands on each transcript, so the gene page can show a
-        # position table for whichever pair is selected without re-aligning in the browser.
-        # OncoKB lists the same variant more than once: in two numbering frames
-        # (MYD88's L265P and L252P are one variant on a 309 aa and a 296 aa transcript),
-        # and again when a change is curated both somatically and in the germline. Left
-        # alone this double counts every position and makes a shift appear on whichever
-        # transcript the other frame was numbered against. Records that describe the same
-        # change AND land on the same codon of every transcript are merged.
-
-        # Where each annotation lands on EVERY transcript, both builds. This is what the
-        # A -> B question needs: compare one hotspot's codon on A against its codon on B.
-        placements = {"oncokb": {}, "hotspots": {}}
+        # Where each annotation lands on EVERY transcript of the gene, both builds, so
+        # the gene page can show a position table for whichever pair is selected without
+        # re-aligning in the browser, and so each transcript can be counted against the
+        # GRCh37 baseline below.
+        #
+        # OncoKB lists the same variant more than once: in two numbering frames (MYD88's
+        # L265P and L252P are one variant on a 309 aa and a 296 aa transcript), and again
+        # when a change is curated both somatically and in the germline. Left alone this
+        # double counts every position. Records that describe the same change AND land on
+        # the same codon of every transcript are merged further down.
         for label, items, records in (("oncokb", onco_items, oncokb_by_gene.get(gene, [])),
                                       ("hotspots", hot_items, canonical_hotspots)):
             pool = anchored[label]
@@ -1069,12 +1067,6 @@ def main():
         for t in transcripts:
             t["oncokb_positions"] = outcome_vs_reference(oncokb_records, t["id"])
             t["hotspots_positions"] = outcome_vs_reference(canonical_hotspots, t["id"])
-        for label, records in (("oncokb", oncokb_records),
-                               ("hotspots", canonical_hotspots)):
-            for record in records:
-                for tid, pos in (record.get("placed") or {}).items():
-                    placements[label].setdefault(tid, []).append(pos)
-
         counts = {
             "oncokb": len(oncokb_records),
             "hotspots": len(canonical_hotspots),
@@ -1112,13 +1104,6 @@ def main():
             # Per-transcript annotation outcomes, so the table can filter on whether a
             # switch moves OncoKB positions, moves hotspots, or changes ClinVar coverage
             # without fetching every shard.
-            # Per-transcript annotation positions, one array per transcript aligned with
-            # the gene's annotation order, so "does switching A to B lose or move a
-            # hotspot?" is a direct comparison rather than a per-pair precompute.
-            "hs_pos": {tid: [p if p else 0 for p in arr]
-                       for tid, arr in placements["hotspots"].items()},
-            "ok_pos": {tid: [p if p else 0 for p in arr]
-                       for tid, arr in placements["oncokb"].items()},
             "tx": {
                 t["id"]: {
                     "ok": [t["oncokb_positions"]["preserved"],
@@ -1158,9 +1143,9 @@ def main():
             "pairs": pairs,
             "annotations": {
                 "oncokb": oncokb_records,
-                # The canonical set, so this list is index-aligned with the hs_pos arrays
-                # in the index. Storing the GRCh38 list unconditionally desynchronised the
-                # two for genes whose hotspots are only curated on GRCh37 (WHR1).
+                # The GRCh37 set wherever one exists -- the frame every position is
+                # measured against. Storing the GRCh38 list here instead put the gene
+                # page's hotspot table in a different frame from its counts.
                 "hotspots": canonical_hotspots,
                 "clinvar": clinvar_by_gene.get(gene, {"pos": [], "end": [], "ref": [],
                                                       "alt": [], "id": [], "cls": []}),

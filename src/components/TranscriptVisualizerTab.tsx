@@ -4,7 +4,7 @@ import { useVisualizerIndex } from '../hooks/useVisualizer'
 import CanonicalPickFlow from './CanonicalPickFlow'
 import {
   pickFor, pairDiff, stripMark, versionMark, sameTranscript, markTooltip, maneLabel,
-  warningsFor, annotationChanges, comparePlacements,
+  warningsFor, annotationChanges,
   type IndexGene, type VisualizerIndex, type ManeStatus,
 } from '../lib/visualizer'
 
@@ -64,23 +64,18 @@ interface Row {
  * Does switching from A to B change how an annotation sits on the transcript?
  *
  * Each transcript carries its [preserved, shifted, lost] profile measured against the
- * clinical GRCh37 protein, so "the switch moves something" is simply the two profiles
- * disagreeing. That is cheap to evaluate for every gene and needs no per-pair precompute.
+ * GRCh37 curated location, so a filter is just "does either side need new numbers?".
+ * Cheap to evaluate for every gene and needs no per-pair precompute.
  */
 function matchesAnnotation(row: Row, filter: string): boolean {
   const a = row.gene.tx?.[stripMark(row.idA)]
   const b = row.gene.tx?.[stripMark(row.idB)]
   if (!a || !b) return false
-  const ia = stripMark(row.idA), ib = stripMark(row.idB)
   switch (filter) {
-    case 'oncokb': {
-      const c = comparePlacements(row.gene.ok_pos?.[ia], row.gene.ok_pos?.[ib])
-      return c.shifted > 0 || c.lost > 0
-    }
-    case 'hotspots': {
-      const c = comparePlacements(row.gene.hs_pos?.[ia], row.gene.hs_pos?.[ib])
-      return c.shifted > 0 || c.lost > 0
-    }
+    // Either transcript needing new numbers against the GRCh37 curated location, which
+    // is what the row's tag shows -- so filtering never hides a tagged row.
+    case 'oncokb':   return a.ok[1] + a.ok[2] + b.ok[1] + b.ok[2] > 0
+    case 'hotspots': return a.hs[1] + a.hs[2] + b.hs[1] + b.hs[2] > 0
     case 'clinvar-loss': return b.cv < a.cv
     case 'clinvar-gain': return b.cv > a.cv
     default:             return true
@@ -526,10 +521,7 @@ export default function TranscriptVisualizerTab() {
                   <td className="px-3 py-1.5 text-xs text-gray-700 max-w-xl">
                     {(() => {
                       const ia = stripMark(row.idA), ib = stripMark(row.idB)
-                      const changes = annotationChanges(
-                        g.tx?.[ia], g.tx?.[ib],
-                        { a: g.ok_pos?.[ia], b: g.ok_pos?.[ib] },
-                        { a: g.hs_pos?.[ia], b: g.hs_pos?.[ib] })
+                      const changes = annotationChanges(g.tx?.[ia], g.tx?.[ib])
                       return changes.length > 0 && (
                         <div className="mb-1 flex flex-wrap gap-1">
                           {changes.map(c => (
@@ -542,7 +534,7 @@ export default function TranscriptVisualizerTab() {
                                   : c.code === 'clinvar_loss' ? 'bg-red-100 text-red-800'
                                   : c.code === 'clinvar_gain' ? 'bg-emerald-100 text-emerald-800'
                                   : 'bg-amber-100 text-amber-800'}`}
-                            >{c.label} {c.count}</span>
+                            >{c.label}{c.count != null ? ` ${c.count}` : ''}</span>
                           ))}
                         </div>
                       )

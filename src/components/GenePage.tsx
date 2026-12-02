@@ -315,10 +315,8 @@ export default function GenePage() {
   // What actually changes between the two selected transcripts. Identical transcripts
   // produce an empty list, which is why this is derived here rather than precomputed.
   const changes = (txA && txB && indexGene)
-    ? annotationChanges(
-        indexGene.tx?.[stripMark(txA.id)], indexGene.tx?.[stripMark(txB.id)],
-        { a: indexGene.ok_pos?.[stripMark(txA.id)], b: indexGene.ok_pos?.[stripMark(txB.id)] },
-        { a: indexGene.hs_pos?.[stripMark(txA.id)], b: indexGene.hs_pos?.[stripMark(txB.id)] })
+    ? annotationChanges(indexGene.tx?.[stripMark(txA.id)],
+                        indexGene.tx?.[stripMark(txB.id)])
     : []
   const shifts = (shard.oncokb_shifts ?? []).filter(s => s.outcome !== 'preserved')
 
