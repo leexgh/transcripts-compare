@@ -364,7 +364,8 @@ export default function GenePage() {
                     <PositionTable
                       title="OncoKB variant"
                       rows={shard.annotations.oncokb.map(v => ({
-                        name: v.protein_change || v.alteration,
+                        name: [v.protein_change || v.alteration, ...(v.aliases ?? [])]
+                          .join(' / '),
                         extra: v.oncogenicity || v.effect || '',
                         a: txA ? v.placed?.[txA.id] ?? null : null,
                         b: txB ? v.placed?.[txB.id] ?? null : null,

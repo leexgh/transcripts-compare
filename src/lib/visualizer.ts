@@ -86,6 +86,8 @@ export interface TranscriptRecord {
 export interface OncoKbVariant {
   /** versioned transcript id -> codon this variant sits at on that transcript */
   placed?:        Record<string, number | null>
+  /** other names OncoKB gives the same variant, e.g. its numbering in the other frame */
+  aliases?:       string[]
   alteration:     string
   protein_change: string
   position:       number | null

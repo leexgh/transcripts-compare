@@ -110,6 +110,9 @@ PANEL_COLUMNS = {
 }
 
 PROTEIN_RE = re.compile(r"^[A-Z*]?(\d+)")
+# Digits removed so "L265P" and "L252P" share a shape and can be recognised as one variant
+# written in two numbering frames.
+SHAPE_RE = re.compile(r"\d+")
 
 # Transcripts that identify a particular reading frame of a split gene. CDKN2A is carried
 # as two genes throughout, so a list naming only "CDKN2A" has to be resolved to whichever
@@ -680,6 +683,7 @@ def main():
 
     index_genes = []
     lift_failures = 0
+    duplicate_oncokb = {}
     for entry in universe:
         gene = entry["current_gene_symbol"]
         if gene not in wanted:
@@ -887,6 +891,13 @@ def main():
 
         # Where each annotation lands on each transcript, so the gene page can show a
         # position table for whichever pair is selected without re-aligning in the browser.
+        # OncoKB lists the same variant more than once: in two numbering frames
+        # (MYD88's L265P and L252P are one variant on a 309 aa and a 296 aa transcript),
+        # and again when a change is curated both somatically and in the germline. Left
+        # alone this double counts every position and makes a shift appear on whichever
+        # transcript the other frame was numbered against. Records that describe the same
+        # change AND land on the same codon of every transcript are merged.
+
         # Where each annotation lands on EVERY transcript, both builds. This is what the
         # A -> B question needs: compare one hotspot's codon on A against its codon on B.
         placements = {"oncokb": {}, "hotspots": {}}
@@ -904,8 +915,6 @@ def main():
                     for t in transcripts
                 }
                 record["placed"] = placed
-                for tid, pos in placed.items():
-                    placements[label].setdefault(tid, []).append(pos)
 
         # ---- pairwise protein differences ----
         # Pairs are keyed by the FULL versioned id on both sides. Keying by accession
@@ -922,8 +931,44 @@ def main():
                 if n is not None:
                     pairs["|".join(sorted((id_a, id_b)))] = n
 
+        # ---- collapse duplicate OncoKB records, then build the position arrays ----
+        onco_records = oncokb_by_gene.get(gene, [])
+        keep, seen = [], {}
+        for i, record in enumerate(onco_records):
+            change = record["protein_change"] or record["alteration"]
+            if record["position"] is None:
+                keep.append(i)                       # nothing to collapse on
+                continue
+            # same change shape (residue letters, position ignored) landing on the same
+            # codon of every transcript == the same variant written twice
+            key = (SHAPE_RE.sub("#", change),
+                   tuple(sorted((record["placed"] or {}).items())))
+            if key in seen:
+                first = onco_records[seen[key]]
+                aliases = first.setdefault("aliases", [])
+                if change != (first["protein_change"] or first["alteration"]):
+                    aliases.append(change)
+                continue
+            seen[key] = i
+            keep.append(i)
+        collapsed = len(onco_records) - len(keep)
+        if collapsed:
+            duplicate_oncokb[gene] = collapsed
+        oncokb_records = [onco_records[i] for i in keep]
+        onco_anchor_kept = [anchored["oncokb"][i] for i in keep
+                            if i < len(anchored["oncokb"])]
+        for t in transcripts:
+            seq = seq_by_id.get(record_key(strip_mark(t["id"]), t["assembly"],
+                                           t["type"]), "")
+            t["oncokb_positions"] = position_outcome(onco_anchor_kept, seq, map_cache)
+        for label, records in (("oncokb", oncokb_records),
+                               ("hotspots", canonical_hotspots)):
+            for record in records:
+                for tid, pos in (record.get("placed") or {}).items():
+                    placements[label].setdefault(tid, []).append(pos)
+
         counts = {
-            "oncokb": len(oncokb_by_gene.get(gene, [])),
+            "oncokb": len(oncokb_records),
             "hotspots": len(canonical_hotspots),
             "clinvar_path_lp": sum(1 for c in clinvar_by_gene.get(gene, {}).get("cls", [])
                                    if c in ("pathogenic", "likely_pathogenic")),
@@ -1003,7 +1048,7 @@ def main():
             "transcripts": transcripts,
             "pairs": pairs,
             "annotations": {
-                "oncokb": oncokb_by_gene.get(gene, []),
+                "oncokb": oncokb_records,
                 # The canonical set, so this list is index-aligned with the hs_pos arrays
                 # in the index. Storing the GRCh38 list unconditionally desynchronised the
                 # two for genes whose hotspots are only curated on GRCh37 (WHR1).
@@ -1048,6 +1093,12 @@ def main():
     print(f"      {os.path.relpath(APP, ROOT)}/genes/ "
           f"({shard_bytes / 1e6:.1f} MB total, "
           f"{shard_bytes / max(1, len(index_genes)) / 1000:.0f} KB average)")
+    if duplicate_oncokb:
+        total = sum(duplicate_oncokb.values())
+        worst = sorted(duplicate_oncokb.items(), key=lambda kv: -kv[1])[:5]
+        print(f"  collapsed {total} duplicate OncoKB records across "
+              f"{len(duplicate_oncokb)} genes (same variant written twice); "
+              f"largest: {worst}")
     if lift_failures:
         print(f"  {lift_failures} GRCh37 transcripts could not be lifted to GRCh38 "
               f"(flagged with lift_ok=false)")
