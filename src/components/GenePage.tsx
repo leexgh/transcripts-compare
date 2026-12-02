@@ -117,11 +117,13 @@ function buildMetrics(
   return rows
 }
 
-function PositionTable({ title, rows, labelA, labelB, extraHeader }: {
+function PositionTable({ title, rows, labelA, labelB, buildA, buildB, extraHeader }: {
   title: string
   rows: { name: string; extra: string; a: number | null; b: number | null }[]
   labelA: string
   labelB: string
+  buildA?: string
+  buildB?: string
   extraHeader: string
 }) {
   const moved = rows.filter(r => r.a !== r.b)
@@ -132,8 +134,14 @@ function PositionTable({ title, rows, labelA, labelB, extraHeader }: {
         <thead className="sticky top-0 bg-gray-50 text-left text-gray-600">
           <tr>
             <th className="px-2 py-1 font-medium">{title}</th>
-            <th className="px-2 py-1 font-medium">Position on {labelA}</th>
-            <th className="px-2 py-1 font-medium">Position on {labelB}</th>
+            <th className="px-2 py-1 font-medium">
+              Position on {labelA}
+              {buildA && <span className="ml-1 font-normal text-gray-500">({buildA})</span>}
+            </th>
+            <th className="px-2 py-1 font-medium">
+              Position on {labelB}
+              {buildB && <span className="ml-1 font-normal text-gray-500">({buildB})</span>}
+            </th>
             <th className="px-2 py-1 font-medium">{extraHeader}</th>
           </tr>
         </thead>
@@ -324,10 +332,12 @@ export default function GenePage() {
                 <th className="py-1 pr-3 font-medium">
                   A · {labelOf(listA)}
                   {txA && <span className="ml-1 font-mono font-normal text-gray-500">{stripMark(txA.id)}</span>}
+                  {txA && <span className="ml-1 font-normal text-gray-500">({txA.assembly})</span>}
                 </th>
                 <th className="py-1 pr-3 font-medium">
                   B · {labelOf(listB)}
                   {txB && <span className="ml-1 font-mono font-normal text-gray-500">{stripMark(txB.id)}</span>}
+                  {txB && <span className="ml-1 font-normal text-gray-500">({txB.assembly})</span>}
                 </th>
               </tr>
             </thead>
@@ -372,6 +382,8 @@ export default function GenePage() {
                       }))}
                       labelA={txA ? stripMark(txA.id) : 'A'}
                       labelB={txB ? stripMark(txB.id) : 'B'}
+                      buildA={txA?.assembly}
+                      buildB={txB?.assembly}
                       extraHeader="Oncogenicity"
                     />
                   )}
@@ -386,6 +398,8 @@ export default function GenePage() {
                       }))}
                       labelA={txA ? stripMark(txA.id) : 'A'}
                       labelB={txB ? stripMark(txB.id) : 'B'}
+                      buildA={txA?.assembly}
+                      buildB={txB?.assembly}
                       extraHeader="Tumours"
                     />
                   )}

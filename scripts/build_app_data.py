@@ -373,7 +373,8 @@ def prefer_plus_clinical(gene, select, plus, prefs):
     return False, ""
 
 
-def build_warnings(gene, transcripts, preservation, note, retired):
+def build_warnings(gene, transcripts, preservation, note, retired,
+                   collapsed_duplicates=0):
     """Cautions a reader should see before trusting a comparison for this gene."""
     out = []
 
@@ -392,12 +393,26 @@ def build_warnings(gene, transcripts, preservation, note, retired):
                      f"annotation, not of the transcripts compared here."),
         })
     if preservation and preservation.get("frame_note"):
-        out.append({
-            "level": "low",
-            "code": "oncokb_frame_disagreement",
-            "text": preservation["frame_note"]
-                    + ". This describes OncoKB's own annotation, not the comparison here.",
-        })
+        # When OncoKB simply names the variant in both frames, the "does not match" count
+        # is just the alternative numbering, not an inconsistency. Those records are
+        # merged above, so say that rather than reporting a mismatch.
+        if collapsed_duplicates:
+            out.append({
+                "level": "low",
+                "code": "oncokb_dual_numbering",
+                "text": (f"OncoKB lists {collapsed_duplicates} of this gene's variants "
+                         f"twice, once in each transcript's numbering (for example "
+                         f"L265P and L252P are one variant). The duplicates are merged "
+                         f"here and both names are shown together."),
+            })
+        else:
+            out.append({
+                "level": "low",
+                "code": "oncokb_frame_disagreement",
+                "text": preservation["frame_note"]
+                        + ". This describes OncoKB's own annotation, not the comparison "
+                          "here.",
+            })
 
     for t in transcripts:
         entries = retired.get((t["base"], t["assembly"]), [])
@@ -454,6 +469,20 @@ def build_warnings(gene, transcripts, preservation, note, retired):
                 "text": (f"{t['base']} could not be lifted from GRCh37 to GRCh38, so it is "
                          f"not drawn on the shared genomic axis."),
             })
+        if t.get("model_from_version") and t.get("protein_length") and t.get("cds_length"):
+            if int(t["cds_length"]) != 3 * (int(t["protein_length"]) + 1):
+                out.append({
+                    "transcript": t["id"],
+                    "level": "medium",
+                    "code": "model_version_substituted",
+                    "text": (f"No exon model exists for {t['id']}, so the structure drawn "
+                             f"is {t['model_from_version']}'s. That version encodes a "
+                             f"different protein ({t['protein_length']} aa here vs "
+                             f"{int(t['cds_length']) // 3 - 1} aa in the model), so the "
+                             f"exon boundaries and UTR lengths shown are not this "
+                             f"transcript's."),
+                })
+
         # Baitset gaps are deliberately NOT warned on. Partial probe coverage of an
         # exon is treated as covered, because capture pulls in fragments past each probe.
         # See docs/TO_VERIFY.md -- this needs checking against real coverage data.
@@ -522,11 +551,17 @@ def main():
         mane_accessions[row["Ensembl_nuc"].split(".")[0]] = key
         mane_accessions[row["RefSeq_nuc"].split(".")[0]] = key
 
+    # Keyed by the exact versioned id, with every version of an accession kept so a
+    # fallback can be reported rather than made silently. Keying by accession alone drew
+    # MYD88's NM_002468.4 (309 aa) using NM_002468.5's exon model (296 aa), so the track
+    # and the UTR/CDS figures described a different transcript than the protein did.
     models = defaultdict(dict)
+    models_by_base = defaultdict(lambda: defaultdict(list))
     for assembly in ("GRCh37", "GRCh38"):
         for row in read_tsv(os.path.join(OUT_DIR,
                                          f"transcript_models_{assembly.lower()}.tsv")):
-            models[assembly][row["transcript_base"]] = row
+            models[assembly][row["transcript_id"]] = row
+            models_by_base[assembly][row["transcript_base"]].append(row)
     summaries = defaultdict(dict)
     for assembly in ("GRCh37", "GRCh38"):
         for row in read_tsv(os.path.join(
@@ -743,7 +778,15 @@ def main():
             keys = tx_entry["lists"]
             base = referenced.split(".")[0]
             slot = "ensembl" if base.startswith("ENST") else "refseq"
-            model = models[assembly].get(base, {})
+            model = models[assembly].get(referenced)
+            model_from = ""
+            if model is None:
+                # No model for this exact version. Use another version of the accession,
+                # but say so -- it is only safe when the protein is unchanged.
+                others = models_by_base[assembly].get(base, [])
+                model = max(others, key=lambda r: int(r["transcript_version"] or 0)) \
+                    if others else {}
+                model_from = model.get("transcript_id", "")
             summary = summaries[assembly].get(base, {})
             # Look the sequence up by the exact id a list named, not by the accession:
             # NM_002468.4 and NM_002468.5 are different proteins.
@@ -787,6 +830,8 @@ def main():
                     summary.get("baitset_large_exons_partial", ""),
                 "clinvar_path_lp_coding": summary.get("clinvar_path_lp_coding", ""),
                 "modelled": bool(exon_starts),
+                # set when the drawn structure comes from a different version
+                "model_from_version": model_from or None,
                 "protein": sequence,
             }
             # GRCh37 exons lifted onto the GRCh38 axis so one plot can show both.
@@ -976,7 +1021,8 @@ def main():
         }
 
         warnings = build_warnings(gene, transcripts, preservation.get(gene),
-                                  notes.get(gene, ""), retired)
+                                  notes.get(gene, ""), retired,
+                                  duplicate_oncokb.get(gene, 0))
         for referenced, assembly, used, available in version_misses:
             warnings.append({
                 "transcript": referenced,

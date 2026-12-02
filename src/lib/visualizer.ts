@@ -71,6 +71,8 @@ export interface TranscriptRecord {
   baitset_exons_uncovered: string
   clinvar_path_lp_coding: string
   modelled:        boolean
+  /** set when the drawn exon structure comes from a different version of the accession */
+  model_from_version?: string | null
   protein:         string
   oncokb_positions?:   PositionOutcome
   hotspots_positions?: PositionOutcome
