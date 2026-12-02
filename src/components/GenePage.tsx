@@ -5,7 +5,7 @@ import GeneBrowser from './GeneBrowser'
 import SequenceCompare from './SequenceCompare'
 import {
   pickFor, pairDiff, stripMark, versionMark, sameTranscript, maneLabel, markTooltip,
-  WARNING_STYLE, exonsOn38, cdsOn38, warningsFor, annotationChanges,
+  WARNING_STYLE, exonsOn38, warningsFor, annotationChanges,
   SOURCE_ANNOTATION_CODES,
   type TranscriptRecord, type GeneShard, type IndexGene, type Warning,
 } from '../lib/visualizer'
@@ -54,12 +54,14 @@ function annotationsIn(shard: GeneShard, t: TranscriptRecord | undefined) {
       clinvar++
     }
   }
-  const [cdsStart, cdsEnd] = cdsOn38(t)
-  const codons = cdsStart && cdsEnd && t.protein_length ? t.protein_length : 0
+  // Counted by where the annotation actually lands, not by whether its GRCh37 number
+  // happens to fit inside this transcript. The length test over-counted on 1,057 of
+  // 3,597 transcripts: WHR1's D89 sits in an exon 1 that NM_004197.2 removed, yet 89 is
+  // still <= its 254 residues, so the row claimed a hotspot the row below called lost.
   const oncokb = shard.annotations.oncokb.filter(
-    v => v.position !== null && v.position <= codons).length
+    v => v.placed?.[t.id] != null).length
   const hotspots = shard.annotations.hotspots.filter(
-    h => h.position !== null && h.position <= codons).length
+    h => h.placed?.[t.id] != null).length
   const germline = shard.annotations.germline_intronic.filter(
     v => v.start !== null && t.tx_start !== null && t.tx_end !== null
       && v.start >= t.tx_start && v.start <= t.tx_end).length
