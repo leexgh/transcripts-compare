@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react'
+import React, { Fragment, useMemo } from 'react'
 import { useParams, useSearchParams, Link } from 'react-router-dom'
 import { useVisualizerIndex, useGeneShard } from '../hooks/useVisualizer'
 import GeneBrowser from './GeneBrowser'
@@ -201,40 +201,54 @@ function gtexLabel(t: TranscriptRecord | undefined): string {
 }
 
 /** One short paragraph: what changes going from A to B. */
+/** One scannable fact. `alert` marks the ones a reader should not skim past. */
+type SummaryLine = { label: string; text: string; alert?: boolean }
+type Summary = { headline?: string; lines: SummaryLine[] }
+
 function buildSummary(
   shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
   diff: number | null, profile: TranscriptProfile,
-): string {
-  if (!a || !b) return 'Only one of the two lists has a transcript for this gene, so there is nothing to compare.'
-  if (sameTranscript(a.id, b.id)) return 'Both lists choose the same transcript — nothing changes.'
+): Summary {
+  if (!a || !b) {
+    return { headline: 'Only one of the two lists has a transcript for this gene, so there is nothing to compare.', lines: [] }
+  }
+  if (sameTranscript(a.id, b.id)) {
+    return { headline: 'Both lists choose the same transcript — nothing changes.', lines: [] }
+  }
 
-  const parts: string[] = []
-  parts.push(diff === 0
-    ? 'The two transcripts encode an identical protein, so every annotated position keeps its codon number'
-    : diff !== null
-      ? `The proteins differ at ${diff} residue${diff === 1 ? '' : 's'}`
-      : 'The proteins could not be compared')
+  const lines: SummaryLine[] = []
+  lines.push({
+    label: 'Protein',
+    text: diff === 0 ? 'identical'
+      : diff !== null ? `${diff} residue${diff === 1 ? '' : 's'} differ`
+      : 'could not be compared',
+    alert: !!diff,
+  })
 
   // Both sides measured against the same fixed baseline -- the GRCh37 curated location --
-  // so the two numbers are directly comparable and neither depends on the other.
-  const side = (m: Movement | undefined) => {
-    if (!m) return 'no data'
-    if (!m.shifted && !m.lost) return 'none'
-    return [m.shifted ? `${m.shifted} renumbered` : '', m.lost ? `${m.lost} lost` : '']
-      .filter(Boolean).join(' and ')
+  // so the two phrases are directly comparable and neither depends on the other.
+  const side = (name: string, m: Movement | undefined) => {
+    if (!m || !m.total) return `${name} —`
+    const one = m.total === 1
+    if (!m.shifted && !m.lost) return `${name} keeps ${one ? 'it' : `all ${m.total}`}`
+    const bits = [m.shifted ? `renumbers ${one ? 'it' : m.shifted}` : '',
+                  m.lost ? `loses ${one ? 'it' : m.lost}` : ''].filter(Boolean)
+    return `${name} ${bits.join(', ')}${one ? '' : ` of ${m.total}`}`
   }
-  const describe = (key: 'ok' | 'hs', noun: string) => {
+  const annotation = (key: 'ok' | 'hs', label: string) => {
     const ma = profile.a?.[key], mb = profile.b?.[key]
     const total = ma?.total || mb?.total || 0
-    if (!total) return ''
-    return `of ${total} GRCh37 ${noun}, A needs ${side(ma)} and B needs ${side(mb)}`
+    if (!total) return
+    lines.push({
+      label, text: `${side('A', ma)} · ${side('B', mb)}`,
+      alert: !!((ma?.shifted ?? 0) + (ma?.lost ?? 0) + (mb?.shifted ?? 0) + (mb?.lost ?? 0)),
+    })
   }
-  for (const text of [describe('ok', 'OncoKB variant position(s)'),
-                      describe('hs', 'cancer hotspot position(s)')]) {
-    if (text) parts.push(text)
-  }
+  annotation('ok', 'OncoKB')
+  annotation('hs', 'Hotspots')
+
   if (a.exon_count !== b.exon_count) {
-    parts.push(`exon count goes from ${a.exon_count} to ${b.exon_count}`)
+    lines.push({ label: 'Exons', text: `${a.exon_count} → ${b.exon_count}`, alert: true })
   }
 
   // ClinVar is counted inside each transcript's exons, so the delta is gain or loss of
@@ -242,24 +256,26 @@ function buildSummary(
   const ca = annotationsIn(shard, a), cb = annotationsIn(shard, b)
   if (ca.clinvar !== cb.clinvar) {
     const delta = cb.clinvar - ca.clinvar
-    parts.push(delta > 0
-      ? `${delta} more pathogenic/likely pathogenic ClinVar variant${delta === 1 ? '' : 's'} fall inside B (${ca.clinvar} → ${cb.clinvar})`
-      : `${-delta} pathogenic/likely pathogenic ClinVar variant${delta === -1 ? '' : 's'} drop out of B (${ca.clinvar} → ${cb.clinvar})`)
+    lines.push({
+      label: 'ClinVar P/LP',
+      text: `${ca.clinvar} → ${cb.clinvar} (${delta > 0 ? '+' : ''}${delta} in B's exons)`,
+      alert: delta < 0,
+    })
   } else if (ca.clinvar) {
-    parts.push(`both cover the same ${ca.clinvar} pathogenic/likely pathogenic ClinVar variants`)
+    lines.push({ label: 'ClinVar P/LP', text: `both cover ${ca.clinvar}` })
   }
 
   const rank = b.gtex?.rank, gtexTotal = b.gtex?.gene_transcripts_in_gtex
   if (rank && gtexTotal) {
-    const ordinal = rank === 1 ? 'the highest'
-      : rank === 2 ? 'the 2nd highest'
-      : rank === 3 ? 'the 3rd highest'
-      : `the ${rank}th highest`
-    parts.push(`B is ${ordinal} expressed of ${gtexTotal} transcripts GTEx reports for this gene`)
+    const ordinal = rank === 1 ? 'highest'
+      : rank === 2 ? '2nd highest'
+      : rank === 3 ? '3rd highest'
+      : `${rank}th highest`
+    lines.push({ label: 'GTEx', text: `B is ${ordinal} of ${gtexTotal} transcripts` })
   } else if (!b.gtex) {
-    parts.push('B is not quantified by GTEx')
+    lines.push({ label: 'GTEx', text: 'B is not quantified' })
   }
-  return parts.join('; ') + '.'
+  return { headline: undefined, lines }
 }
 
 export default function GenePage() {
@@ -345,9 +361,21 @@ export default function GenePage() {
         {/* ---------- Summary ---------- */}
         <section className="rounded border bg-white p-3">
           <h2 className="text-sm font-semibold text-gray-800">Summary</h2>
-          <p className="mt-1 rounded border-l-4 border-blue-500 bg-blue-50 px-3 py-2 text-sm font-medium text-gray-900 leading-relaxed">
-            {summary}
-          </p>
+          <div className="mt-1 rounded border-l-4 border-blue-500 bg-blue-50 px-3 py-2 text-sm text-gray-900">
+            {summary.headline && <p className="font-medium">{summary.headline}</p>}
+            {summary.lines.length > 0 && (
+              <dl className="grid grid-cols-[7.5rem_1fr] gap-x-3 gap-y-1">
+                {summary.lines.map(l => (
+                  <Fragment key={l.label}>
+                    <dt className="text-gray-600">{l.label}</dt>
+                    <dd className={l.alert ? 'font-semibold text-amber-900' : 'text-gray-900'}>
+                      {l.text}
+                    </dd>
+                  </Fragment>
+                ))}
+              </dl>
+            )}
+          </div>
 
           <table className="mt-3 w-full text-xs">
             <thead>
