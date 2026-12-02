@@ -121,7 +121,7 @@ function buildMetrics(
   const against = (m: Movement | undefined) => {
     if (!m || m.total === 0) return '—'
     if (!m.shifted && !m.lost) return `all ${m.total} unchanged`
-    return [m.shifted ? `${m.shifted} renumbered` : '', m.lost ? `${m.lost} lost` : '']
+    return [m.shifted ? `${m.shifted} shifted` : '', m.lost ? `${m.lost} lost` : '']
       .filter(Boolean).join(', ') + ` of ${m.total}`
   }
   const push = (label: string, key: 'ok' | 'hs') => {
@@ -220,7 +220,7 @@ function buildSummary(
   lines.push({
     label: 'Protein',
     text: diff === 0 ? 'identical'
-      : diff !== null ? `${diff} residue${diff === 1 ? '' : 's'} differ`
+      : diff !== null ? `${diff} protein sequence differ`
       : 'could not be compared',
     alert: !!diff,
   })
@@ -231,7 +231,7 @@ function buildSummary(
     if (!m || !m.total) return `${name} —`
     const one = m.total === 1
     if (!m.shifted && !m.lost) return `${name} keeps ${one ? 'it' : `all ${m.total}`}`
-    const bits = [m.shifted ? `renumbers ${one ? 'it' : m.shifted}` : '',
+    const bits = [m.shifted ? `shifts ${one ? 'it' : m.shifted}` : '',
                   m.lost ? `loses ${one ? 'it' : m.lost}` : ''].filter(Boolean)
     return `${name} ${bits.join(', ')}${one ? '' : ` of ${m.total}`}`
   }
@@ -426,8 +426,7 @@ export default function GenePage() {
                     <PositionTable
                       title="OncoKB variant"
                       rows={shard.annotations.oncokb.map(v => ({
-                        name: [v.protein_change || v.alteration, ...(v.aliases ?? [])]
-                          .join(' / '),
+                        name: v.protein_change || v.alteration,
                         extra: v.oncogenicity || v.effect || '',
                         a: txA ? v.placed?.[txA.id] ?? null : null,
                         b: txB ? v.placed?.[txB.id] ?? null : null,
