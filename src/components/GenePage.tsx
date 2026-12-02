@@ -5,7 +5,7 @@ import GeneBrowser from './GeneBrowser'
 import SequenceCompare from './SequenceCompare'
 import {
   pickFor, pairDiff, stripMark, versionMark, sameTranscript, maneLabel, markTooltip,
-  WARNING_STYLE, exonsOn38, cdsOn38, warningsFor, annotationChanges, comparePlacements,
+  WARNING_STYLE, exonsOn38, cdsOn38, warningsFor, annotationChanges,
   SOURCE_ANNOTATION_CODES,
   type TranscriptRecord, type GeneShard, type IndexGene, type Warning,
 } from '../lib/visualizer'
@@ -67,6 +67,18 @@ function annotationsIn(shard: GeneShard, t: TranscriptRecord | undefined) {
 }
 
 type Movement = { preserved: number; shifted: number; lost: number; total: number }
+/** One transcript measured against the GRCh37 curated locations, for each of A and B. */
+type TranscriptProfile = { a?: TxMoves; b?: TxMoves }
+type TxMoves = { ok: Movement; hs: Movement }
+
+/** The index stores [preserved, shifted, lost] per transcript; total is their sum. */
+function toMovement(triple: number[] | undefined): Movement {
+  const [preserved = 0, shifted = 0, lost = 0] = triple ?? []
+  return { preserved, shifted, lost, total: preserved + shifted + lost }
+}
+function txMoves(entry: { ok: number[]; hs: number[] } | undefined): TxMoves | undefined {
+  return entry ? { ok: toMovement(entry.ok), hs: toMovement(entry.hs) } : undefined
+}
 
 interface Metric {
   label: string
@@ -77,7 +89,7 @@ interface Metric {
 
 function buildMetrics(
   shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
-  diff: number | null, moves: { ok: Movement; hs: Movement },
+  diff: number | null, profile: TranscriptProfile,
 ): Metric[] {
   const ca = annotationsIn(shard, a), cb = annotationsIn(shard, b)
   const v = (t: TranscriptRecord | undefined, key: keyof TranscriptRecord) =>
@@ -102,20 +114,25 @@ function buildMetrics(
     if (row.label === 'Protein differences') continue
     row.differs = row.a !== '—' && row.b !== '—' && String(row.a) !== String(row.b)
   }
-  // Movement is a property of the A -> B switch, not of either transcript, so both
-  // columns carry the same phrase. Reading each transcript's own profile here was what
-  // let the summary and this table disagree: A and B measure against the annotation's
-  // curation frame, which is a different question from "what changes between them".
-  const movement = (m: Movement) =>
-    m.total === 0 ? '—'
-      : m.shifted || m.lost
-        ? [m.shifted ? `${m.shifted} shift` : '', m.lost ? `${m.lost} lost` : '']
-            .filter(Boolean).join(', ') + ` of ${m.total}`
-        : `all ${m.total} unchanged`
-  rows.push({ label: 'OncoKB variants moved (A → B)', a: movement(moves.ok),
-              b: movement(moves.ok), differs: moves.ok.shifted + moves.ok.lost > 0 })
-  rows.push({ label: 'Cancer hotspots moved (A → B)', a: movement(moves.hs),
-              b: movement(moves.hs), differs: moves.hs.shifted + moves.hs.lost > 0 })
+  // Each column is that transcript measured against the GRCh37 curated location: how
+  // many of these annotations would need a new position number if this transcript were
+  // the one in use. Both columns answer the same question about a fixed baseline, so a
+  // GRCh37 clinical transcript normally reads "all unchanged" and a GRCh38 one does not.
+  const against = (m: Movement | undefined) => {
+    if (!m || m.total === 0) return '—'
+    if (!m.shifted && !m.lost) return `all ${m.total} unchanged`
+    return [m.shifted ? `${m.shifted} renumbered` : '', m.lost ? `${m.lost} lost` : '']
+      .filter(Boolean).join(', ') + ` of ${m.total}`
+  }
+  const push = (label: string, key: 'ok' | 'hs') => {
+    const ma = profile.a?.[key], mb = profile.b?.[key]
+    rows.push({
+      label, a: against(ma), b: against(mb),
+      differs: (ma?.shifted ?? 0) + (ma?.lost ?? 0) !== (mb?.shifted ?? 0) + (mb?.lost ?? 0),
+    })
+  }
+  push('OncoKB variants moved (based on GRCh37 OncoKB)', 'ok')
+  push('Cancer hotspots moved (based on GRCh37 cancer hotspots)', 'hs')
   return rows
 }
 
@@ -186,7 +203,7 @@ function gtexLabel(t: TranscriptRecord | undefined): string {
 /** One short paragraph: what changes going from A to B. */
 function buildSummary(
   shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
-  diff: number | null, moves: { ok: Movement; hs: Movement },
+  diff: number | null, profile: TranscriptProfile,
 ): string {
   if (!a || !b) return 'Only one of the two lists has a transcript for this gene, so there is nothing to compare.'
   if (sameTranscript(a.id, b.id)) return 'Both lists choose the same transcript — nothing changes.'
@@ -198,15 +215,22 @@ function buildSummary(
       ? `The proteins differ at ${diff} residue${diff === 1 ? '' : 's'}`
       : 'The proteins could not be compared')
 
-  const describe = (m: Movement, noun: string) => {
-    if (!m.total) return ''
-    if (m.lost) return `${m.lost} of ${m.total} ${noun} have no counterpart on B`
-      + (m.shifted ? ` and ${m.shifted} more shift position` : '')
-    if (m.shifted) return `${m.shifted} of ${m.total} ${noun} shift position, none are lost`
-    return `all ${m.total} ${noun} stay at the same position`
+  // Both sides measured against the same fixed baseline -- the GRCh37 curated location --
+  // so the two numbers are directly comparable and neither depends on the other.
+  const side = (m: Movement | undefined) => {
+    if (!m) return 'no data'
+    if (!m.shifted && !m.lost) return 'none'
+    return [m.shifted ? `${m.shifted} renumbered` : '', m.lost ? `${m.lost} lost` : '']
+      .filter(Boolean).join(' and ')
   }
-  for (const text of [describe(moves.ok, 'OncoKB variants'),
-                      describe(moves.hs, 'cancer hotspots')]) {
+  const describe = (key: 'ok' | 'hs', noun: string) => {
+    const ma = profile.a?.[key], mb = profile.b?.[key]
+    const total = ma?.total || mb?.total || 0
+    if (!total) return ''
+    return `of ${total} GRCh37 ${noun}, A needs ${side(ma)} and B needs ${side(mb)}`
+  }
+  for (const text of [describe('ok', 'OncoKB variant position(s)'),
+                      describe('hs', 'cancer hotspot position(s)')]) {
     if (text) parts.push(text)
   }
   if (a.exon_count !== b.exon_count) {
@@ -272,14 +296,14 @@ export default function GenePage() {
 
   const labelOf = (key: string) => index?.meta.lists.find(l => l.key === key)?.label ?? key
   const diff = indexGene && txA && txB ? pairDiff(indexGene, txA.id, txB.id) : null
-  const moves = {
-    ok: comparePlacements(indexGene?.ok_pos?.[stripMark(txA?.id ?? '')],
-                          indexGene?.ok_pos?.[stripMark(txB?.id ?? '')]),
-    hs: comparePlacements(indexGene?.hs_pos?.[stripMark(txA?.id ?? '')],
-                          indexGene?.hs_pos?.[stripMark(txB?.id ?? '')]),
+  // Each transcript against the GRCh37 curated locations, which is the baseline both the
+  // summary and the comparison table report -- so they cannot disagree.
+  const profile: TranscriptProfile = {
+    a: txMoves(indexGene?.tx?.[stripMark(txA?.id ?? '')]),
+    b: txMoves(indexGene?.tx?.[stripMark(txB?.id ?? '')]),
   }
-  const metrics = buildMetrics(shard, txA, txB, diff, moves)
-  const summary = buildSummary(shard, txA, txB, diff, moves)
+  const metrics = buildMetrics(shard, txA, txB, diff, profile)
+  const summary = buildSummary(shard, txA, txB, diff, profile)
   const highlight = new Set([txA?.base, txB?.base].filter(Boolean) as string[])
   // Scoped to the two selected transcripts. HDAC7, for example, has a wrong-assembly
   // transcript that only one isoform list names; showing it while comparing two other

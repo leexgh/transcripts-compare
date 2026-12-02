@@ -227,39 +227,47 @@ def mapped_position(anchor, candidate, position, cache):
     return mapping.get(position)
 
 
-def position_outcome(anchored, candidate, cache):
-    """{preserved, shifted, lost} for annotations anchored on their own transcript."""
-    total = len(anchored)
-    if not total or not candidate:
-        return {"preserved": 0, "shifted": 0, "lost": 0, "total": total}
-    preserved = shifted = lost = 0
-    for position, anchor in anchored:
-        if not anchor:
+def reference_sequence(record, label, proteins):
+    """The GRCh37 curated transcript's protein, which fixes the baseline numbering."""
+    if label == "oncokb":
+        declared = (record.get("grch37_isoform") or "").strip()
+    else:
+        declared = (record.get("declared") or {}).get("GRCh37", "")
+    if not declared:
+        return ""
+    kind = "ensembl" if declared.startswith("ENST") else "refseq"
+    return proteins[("GRCh37", kind)].get(declared, "")
+
+
+def in_reference_frame(record, label, proteins):
+    """True when the GRCh37 curated transcript carries this change at the number given."""
+    sequence = reference_sequence(record, label, proteins)
+    position = record.get("position")
+    if not sequence or not position:
+        return False
+    residue = ((record.get("protein_change") or record.get("ref_aa") or "")[:1])
+    if position > len(sequence):
+        return False
+    return not residue or residue in ("X", "*") or sequence[position - 1] == residue
+
+
+def outcome_vs_reference(records, transcript_id):
+    """{preserved, shifted, lost} for one transcript against the GRCh37 baseline.
+
+    "shifted" is the thing being counted: an annotation that needs a NEW number on this
+    transcript because its codon is not the one GRCh37 lists it at. "lost" has no codon
+    on this transcript at all.
+    """
+    preserved = shifted = lost = total = 0
+    for record in records:
+        reference = record.get("reference_position")
+        if reference is None:
+            continue
+        total += 1
+        placed = (record.get("placed") or {}).get(transcript_id)
+        if placed is None:
             lost += 1
-            continue
-        if anchor == candidate:
-            preserved += 1
-            continue
-        if position == len(anchor) + 1:
-            # stop-codon hotspot: preserved only when the candidate ends at the same codon
-            if len(candidate) == len(anchor):
-                preserved += 1
-            else:
-                shifted += 1
-            continue
-        key = (id(anchor), id(candidate))
-        mapping = cache.get(key)
-        if mapping is None:
-            mapping = {}
-            for bl in SequenceMatcher(None, anchor, candidate,
-                                      autojunk=False).get_matching_blocks():
-                for k in range(bl.size):
-                    mapping[bl.a + k + 1] = bl.b + k + 1
-            cache[key] = mapping
-        target = mapping.get(position)
-        if target is None:
-            lost += 1
-        elif target == position:
+        elif placed == reference:
             preserved += 1
         else:
             shifted += 1
@@ -398,27 +406,17 @@ def build_warnings(gene, transcripts, preservation, note, retired,
                      f"cannot be placed on any of them. This is a property of OncoKB's "
                      f"annotation, not of the transcripts compared here."),
         })
-    if preservation and preservation.get("frame_note"):
-        # When OncoKB simply names the variant in both frames, the "does not match" count
-        # is just the alternative numbering, not an inconsistency. Those records are
-        # merged above, so say that rather than reporting a mismatch.
-        if collapsed_duplicates:
-            out.append({
-                "level": "low",
-                "code": "oncokb_dual_numbering",
-                "text": (f"OncoKB lists {collapsed_duplicates} of this gene's variants "
-                         f"twice, once in each transcript's numbering (for example "
-                         f"L265P and L252P are one variant). The duplicates are merged "
-                         f"here and both names are shown together."),
-            })
-        else:
-            out.append({
-                "level": "low",
-                "code": "oncokb_frame_disagreement",
-                "text": preservation["frame_note"]
-                        + ". This describes OncoKB's own annotation, not the comparison "
-                          "here.",
-            })
+    # Dual numbering is no longer worth a note: every position is now measured against
+    # the GRCh37 curated location, and the duplicate written in the other transcript's
+    # numbering is merged into it, so the two names describe one baseline.
+    if preservation and preservation.get("frame_note") and not collapsed_duplicates:
+        out.append({
+            "level": "low",
+            "code": "oncokb_frame_disagreement",
+            "text": preservation["frame_note"]
+                    + ". This describes OncoKB's own annotation, not the comparison "
+                      "here.",
+        })
 
     for t in transcripts:
         entries = retired.get((t["base"], t["assembly"]), [])
@@ -950,29 +948,32 @@ def main():
                        "declared": {"GRCh38": v["grch38_isoform"],
                                     "GRCh37": v["grch37_isoform"]}}
                       for v in oncokb_by_gene.get(gene, [])]
-        # One canonical hotspot set per gene. The two files describe the same hotspots in
-        # different frames -- 679 of 682 genes have identical counts -- so taking both
-        # would double count. GRCh38 is preferred; GRCh37 is used where it is all there is.
-        canonical_hotspots = (hotspots_by_assembly["GRCh38"].get(gene)
-                              or hotspots_by_assembly["GRCh37"].get(gene) or [])
+        # One canonical hotspot set per gene, and it is the GRCh37 one. The two files
+        # describe the same hotspots in different frames -- 679 of 682 genes have
+        # identical counts -- so taking both would double count. GRCh37 is the reference
+        # frame throughout: the question this answers is "against the GRCh37 curated
+        # location, does this transcript need a new number?", so GRCh38 is used only for
+        # genes the GRCh37 file does not cover at all.
+        canonical_hotspots = hotspots_by_assembly["GRCh37"].get(gene) or []
+        hotspot_frame = "GRCh37"
+        if not canonical_hotspots:
+            canonical_hotspots = hotspots_by_assembly["GRCh38"].get(gene) or []
+            hotspot_frame = "GRCh38"
         hot_items = [{"position": h["position"], "ref_aa": h["ref_aa"],
                       "declared": h["declared"],
                       "is_stop": (h["residue"] or "").startswith("*")}
                      for h in canonical_hotspots]
-        # Anchored once, on whichever build's sequence carries the residue. A protein
-        # alignment is build independent, so a hotspot anchored on a GRCh38 transcript
-        # still places correctly on a GRCh37 one -- which is what makes "switching from A
-        # to B, do I lose a hotspot?" answerable across builds at all.
+        # Anchored on the GRCh37 curation. A protein alignment is build independent, so a
+        # position anchored on a GRCh37 transcript places correctly on a GRCh38 one; what
+        # the frame fixes is the BASELINE every transcript is measured against, so
+        # "shifted" always means "needs a different number from the one GRCh37 lists".
         anchored = {
-            "oncokb": anchor_positions(onco_items, "ANY", gene_sequences, proteins),
-            "hotspots": anchor_positions(hot_items, "ANY", gene_sequences, proteins),
+            "oncokb": anchor_positions(onco_items, "GRCh37", gene_sequences, proteins),
+            "hotspots": anchor_positions(hot_items, hotspot_frame, gene_sequences,
+                                         proteins),
         }
 
         map_cache = {}
-        for t in transcripts:
-            seq = seq_by_id.get(record_key(strip_mark(t["id"]), t["assembly"], t["type"]), "")
-            t["oncokb_positions"] = position_outcome(anchored["oncokb"], seq, map_cache)
-            t["hotspots_positions"] = position_outcome(anchored["hotspots"], seq, map_cache)
 
         # Where each annotation lands on each transcript, so the gene page can show a
         # position table for whichever pair is selected without re-aligning in the browser.
@@ -1000,6 +1001,16 @@ def main():
                     for t in transcripts
                 }
                 record["placed"] = placed
+                # The baseline every transcript is measured against: where this
+                # annotation sits in the GRCh37 curation's own numbering. Computed by
+                # mapping the anchor onto the GRCh37 declared transcript rather than
+                # trusting the number as written, so OncoKB's two numberings of one
+                # variant agree on their baseline instead of each claiming its own.
+                ref_seq = reference_sequence(record, label, proteins)
+                position = items[i]["position"]
+                record["reference_position"] = (
+                    mapped_position(anchor, ref_seq, position, map_cache)
+                    if ref_seq and ref_seq != anchor else position)
 
         # ---- pairwise protein differences ----
         # Pairs are keyed by the FULL versioned id on both sides. Keying by accession
@@ -1030,6 +1041,19 @@ def main():
                    tuple(sorted((record["placed"] or {}).items())))
             if key in seen:
                 first = onco_records[seen[key]]
+                # The survivor must be the one written in GRCh37's numbering, so the name
+                # shown and the baseline it is measured against agree. MYD88's L265P and
+                # L252P are one variant; keeping whichever happened to come first in the
+                # file would have labelled it L252P while measuring it at 265.
+                if (in_reference_frame(record, "oncokb", proteins)
+                        and not in_reference_frame(first, "oncokb", proteins)):
+                    record["aliases"] = first.pop("aliases", [])
+                    other = first["protein_change"] or first["alteration"]
+                    if other != change:
+                        record["aliases"].append(other)
+                    keep[keep.index(seen[key])] = i
+                    seen[key] = i
+                    continue
                 aliases = first.setdefault("aliases", [])
                 if change != (first["protein_change"] or first["alteration"]):
                     aliases.append(change)
@@ -1040,12 +1064,11 @@ def main():
         if collapsed:
             duplicate_oncokb[gene] = collapsed
         oncokb_records = [onco_records[i] for i in keep]
-        onco_anchor_kept = [anchored["oncokb"][i] for i in keep
-                            if i < len(anchored["oncokb"])]
+        # Counted against the GRCh37 curated location, not against the other transcript:
+        # "how many of these variants need a new number if this is the transcript used".
         for t in transcripts:
-            seq = seq_by_id.get(record_key(strip_mark(t["id"]), t["assembly"],
-                                           t["type"]), "")
-            t["oncokb_positions"] = position_outcome(onco_anchor_kept, seq, map_cache)
+            t["oncokb_positions"] = outcome_vs_reference(oncokb_records, t["id"])
+            t["hotspots_positions"] = outcome_vs_reference(canonical_hotspots, t["id"])
         for label, records in (("oncokb", oncokb_records),
                                ("hotspots", canonical_hotspots)):
             for record in records:

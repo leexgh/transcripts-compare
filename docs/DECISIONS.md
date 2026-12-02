@@ -122,6 +122,47 @@ check** — RYBP's 228 aa matches UniProt, so the genomic CDS looks like the wro
 
 ---
 
+## A0d. Shift is measured against the GRCh37 curated location
+
+Changed on request, replacing the earlier A -> B movement metric. The question the gene
+page answers is now fixed rather than relative: **against the location GRCh37 OncoKB and
+GRCh37 cancer hotspots give, how many annotations would need a new position number if this
+transcript were the one in use?** Each of A and B gets its own count against that one
+baseline, so the two columns are directly comparable and neither depends on the other.
+
+What changed:
+
+* OncoKB variants are anchored on OncoKB's **GRCh37 declared isoform**, not on whichever
+  build's transcript happened to carry the residue (GRCh38 was tried first before).
+* The canonical cancer hotspot set per gene is now the **GRCh37** file. GRCh38 is used
+  only for genes the GRCh37 file does not cover — in practice, none.
+* Where OncoKB writes one variant twice, once per numbering frame, the **GRCh37-numbered
+  record is the survivor** of the merge, so the name shown and the baseline agree. MYD88
+  now reads `L265P` with `L252P` as its alias, not the other way round.
+* The dual-numbering note was removed. It is no longer informative: both names describe
+  one variant at one baseline.
+
+Verified: all **8,256** OncoKB records whose GRCh37 declared transcript is in the gene's
+transcript set sit at exactly that transcript's codon, so the baseline really is GRCh37's
+numbering. Every gene has a GRCh37 OncoKB isoform and GRCh37 hotspot coverage, so nothing
+falls back to GRCh38. Transcripts with identical proteins now always get identical counts
+(**0** disagreements across 907 genes), and only 13 transcripts lose an annotation
+outright.
+
+MYD88 reads: A `NM_002468.4` (309 aa) *all 8 unchanged*, B `ENST00000650905.2` (296 aa)
+*8 renumbered of 8*. CIC's nine hotspots are anchored at their GRCh37 numbers (R202, R215,
+R1512, R1515 …) and all nine renumber onto the 2,517 aa GRCh38 transcript with **none
+lost** — the two previously reported as lost were an artefact of taking GRCh38 as the
+baseline.
+
+**Note for review:** the gene *table* still tags genes by the A <-> B difference, which is
+a different question ("does switching change anything") from the gene page's fixed
+baseline. For a GRCh38-vs-GRCh38 pair the table shows no shift while the gene page shows a
+count on both sides. Both are correct; say the word if the table should use the GRCh37
+baseline too.
+
+---
+
 ## A. Bugs found in source data
 
 ### A1. Cancer hotspots GRCh37 cites the wrong transcript for two genes
