@@ -73,6 +73,11 @@ export interface TranscriptRecord {
   modelled:        boolean
   /** set when the drawn exon structure comes from a different version of the accession */
   model_from_version?: string | null
+  /** Which annotation release the exon model was read from. Releases only carry the
+   *  versions current when they were cut, so a clinical list naming an older version is
+   *  modelled from an older release -- worth showing, since it is why two transcripts
+   *  with the same protein can still differ in their drawn structure. */
+  model_release?: string | null
   protein:         string
   oncokb_positions?:   PositionOutcome
   hotspots_positions?: PositionOutcome

@@ -95,6 +95,8 @@ function buildMetrics(
     { label: 'ClinVar P/LP in exons', a: ca.clinvar, b: cb.clinvar, differs: false },
     { label: 'Germline intronic in span', a: ca.germline, b: cb.germline, differs: false },
     { label: 'GTEx expression', a: gtexLabel(a), b: gtexLabel(b), differs: false },
+    { label: 'Annotation release', a: v(a, 'model_release'), b: v(b, 'model_release'),
+      differs: false },
   ]
   for (const row of rows) {
     if (row.label === 'Protein differences') continue

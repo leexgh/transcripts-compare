@@ -12,6 +12,8 @@ python3 scripts/rebuild_gene_panels.py          # pre-step 6  -> files/isoform/c
 python3 scripts/build_gene_universe.py          #             -> files/output/gene_universe.tsv
 python3 scripts/fetch_gtex_expression.py        # pre-step 5  -> files/annotations/gtex/   (~15 min, cached)
 python3 scripts/build_transcript_models.py      # pre-step 4  -> files/output/transcript_models_*.tsv
+#   reads a primary annotation release per assembly plus backfill releases, consulted only
+#   for transcript versions the primary lacks; records the release in a `release` column
 python3 scripts/build_annotation_overlays.py    #             -> files/output/clinvar_in_scope_*, transcript_annotation_summary_*
 python3 scripts/audit_canonical_picks.py        # pre-step 7  -> files/output/canonical_pick_audit_grch38.tsv
 python3 scripts/check_oncokb_preservation.py    #             -> files/output/oncokb_preservation_*.tsv

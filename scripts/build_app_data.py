@@ -373,6 +373,12 @@ def prefer_plus_clinical(gene, select, plus, prefs):
     return False, ""
 
 
+def _version_of(row):
+    """Version number off the end of a transcript id, for picking the newest."""
+    _, _, version = (row.get("transcript_id") or "").partition(".")
+    return int(version) if version.isdigit() else 0
+
+
 def build_warnings(gene, transcripts, preservation, note, retired,
                    collapsed_duplicates=0):
     """Cautions a reader should see before trusting a comparison for this gene."""
@@ -469,19 +475,42 @@ def build_warnings(gene, transcripts, preservation, note, retired,
                 "text": (f"{t['base']} could not be lifted from GRCh37 to GRCh38, so it is "
                          f"not drawn on the shared genomic axis."),
             })
-        if t.get("model_from_version") and t.get("protein_length") and t.get("cds_length"):
-            if int(t["cds_length"]) != 3 * (int(t["protein_length"]) + 1):
+        # A coding model should spell exactly the protein shown: cds_length covers the
+        # stop codon, so it is 3 * (aa + 1). Two different things break that, and they
+        # need different wording -- one is a substituted version, the other is the
+        # transcript's own release disagreeing with its own protein record.
+        cds = int(t["cds_length"]) if t.get("cds_length") else 0
+        aa = t.get("protein_length") or 0
+        model_disagrees = bool(cds and aa and cds % 3 == 0 and cds != 3 * (aa + 1))
+        if t.get("model_from_version") and aa and cds:
+            if cds != 3 * (aa + 1):
                 out.append({
                     "transcript": t["id"],
                     "level": "medium",
                     "code": "model_version_substituted",
-                    "text": (f"No exon model exists for {t['id']}, so the structure drawn "
-                             f"is {t['model_from_version']}'s. That version encodes a "
+                    "text": (f"No {t['assembly']} annotation release available here "
+                             f"carries {t['id']}, so the structure drawn is "
+                             f"{t['model_from_version']}'s. That version encodes a "
                              f"different protein ({t['protein_length']} aa here vs "
                              f"{int(t['cds_length']) // 3 - 1} aa in the model), so the "
                              f"exon boundaries and UTR lengths shown are not this "
                              f"transcript's."),
                 })
+        elif model_disagrees:
+            # Same hazard, different cause: nothing was substituted, the release that
+            # annotates this exact version spells a different number of residues than its
+            # own protein record. Positions mapped through the exons will not line up
+            # with positions counted along the sequence.
+            implied = cds // 3 - 1
+            out.append({
+                "transcript": t["id"],
+                "level": "low" if abs(implied - aa) <= 1 else "medium",
+                "code": "model_protein_disagreement",
+                "text": (f"{t['assembly']}'s annotation of {t['id']} codes for "
+                         f"{implied} aa, but its protein record is {aa} aa. The exon "
+                         f"structure and the sequence disagree about this transcript, so "
+                         f"genomic and protein positions may not correspond."),
+            })
 
         # Baitset gaps are deliberately NOT warned on. Partial probe coverage of an
         # exon is treated as covered, because capture pulls in fragments past each probe.
@@ -562,12 +591,21 @@ def main():
                                          f"transcript_models_{assembly.lower()}.tsv")):
             models[assembly][row["transcript_id"]] = row
             models_by_base[assembly][row["transcript_base"]].append(row)
+    # Keyed by the exact version for the same reason the models are: ClinVar and baitset
+    # counts are computed per exon model, and two versions of one accession can differ in
+    # their exons. Keying on the accession alone let whichever version sorted last decide
+    # the counts shown for every version.
     summaries = defaultdict(dict)
+    summaries_by_base = defaultdict(dict)
     for assembly in ("GRCh37", "GRCh38"):
         for row in read_tsv(os.path.join(
                 OUT_DIR, f"transcript_annotation_summary_{assembly.lower()}.tsv"),
                 required=False):
-            summaries[assembly][row["transcript_base"]] = row
+            summaries[assembly][row["transcript_id"]] = row
+            base = row["transcript_base"]
+            kept = summaries_by_base[assembly].get(base)
+            if kept is None or _version_of(row) > _version_of(kept):
+                summaries_by_base[assembly][base] = row
 
     proteins = {
         ("GRCh37", "ensembl"): load_proteins("ensembl_transcripts_grch37.tsv",
@@ -787,7 +825,8 @@ def main():
                 model = max(others, key=lambda r: int(r["transcript_version"] or 0)) \
                     if others else {}
                 model_from = model.get("transcript_id", "")
-            summary = summaries[assembly].get(base, {})
+            summary = (summaries[assembly].get(referenced)
+                       or summaries_by_base[assembly].get(base, {}))
             # Look the sequence up by the exact id a list named, not by the accession:
             # NM_002468.4 and NM_002468.5 are different proteins.
             index = proteins[(assembly, slot)]
@@ -832,6 +871,7 @@ def main():
                 "modelled": bool(exon_starts),
                 # set when the drawn structure comes from a different version
                 "model_from_version": model_from or None,
+                "model_release": model.get("release", "") or None,
                 "protein": sequence,
             }
             # GRCh37 exons lifted onto the GRCh38 axis so one plot can show both.

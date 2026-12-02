@@ -46,14 +46,31 @@ FILES = os.path.join(ROOT, "files")
 OUT_DIR = os.path.join(FILES, "output")
 UNIVERSE = os.path.join(OUT_DIR, "gene_universe.tsv")
 
+# Releases to read, primary first. A release only carries the transcript versions that
+# were current when it was cut, so an isoform list naming an older version finds no model
+# in the primary file. The backfills are consulted ONLY for versions the primary lacks:
+# NCBI re-annotated GRCh37.p13 with a later annotation release, so the GCF file carries
+# NM_002468.5 while the original p13 release -- which is the one the clinical lists were
+# written against -- carries .4. Same assembly throughout; a backfill from the other build
+# would put the model in the wrong coordinate space.
 ENSEMBL_GTF = {
-    "GRCh37": os.path.join(FILES, "input", "Homo_sapiens.GRCh37.87.gtf"),
-    "GRCh38": os.path.join(FILES, "input", "Homo_sapiens.GRCh38.111.gtf"),
+    "GRCh37": [("Ensembl 87", "Homo_sapiens.GRCh37.87.gtf")],
+    "GRCh38": [("Ensembl 111", "Homo_sapiens.GRCh38.111.gtf"),
+               ("Ensembl 116", "Homo_sapiens.GRCh38.116.gtf")],
 }
 REFSEQ_GFF = {
-    "GRCh37": os.path.join(FILES, "input", "GCF_000001405.25_GRCh37.p13_genomic.gff"),
-    "GRCh38": os.path.join(FILES, "input", "GCF_000001405.40_GRCh38.p14_genomic.gff"),
+    "GRCh37": [("GRCh37.p13 (current annotation)",
+                "GCF_000001405.25_GRCh37.p13_genomic.gff"),
+               ("GRCh37.p13 (original)", "ref_GRCh37.p13_top_level.gff3"),
+               ("GRCh37.p10", "ref_GRCh37.p10_top_level.gff3")],
+    "GRCh38": [("GRCh38.p14", "GCF_000001405.40_GRCh38.p14_genomic.gff"),
+               ("GRCh38.p12", "GCF_000001405.38_GRCh38.p12_genomic.gff")],
 }
+ENSEMBL_GTF = {a: [(label, os.path.join(FILES, "input", n)) for label, n in v]
+               for a, v in ENSEMBL_GTF.items()}
+REFSEQ_GFF = {a: [(label, os.path.join(FILES, "input", n)) for label, n in v]
+              for a, v in REFSEQ_GFF.items()}
+
 PROTEIN_TABLES = {
     ("GRCh37", "ensembl"): ("ensembl_transcripts_grch37.tsv", "ensembl_transcript_id"),
     ("GRCh38", "ensembl"): ("ensembl_transcripts_grch38.tsv", "ensembl_transcript_id"),
@@ -80,7 +97,7 @@ HEADER = ["transcript_id", "transcript_base", "transcript_version", "source", "a
           "cds_start", "cds_end", "cds_length", "codon_count", "protein_length",
           "utr5_length", "utr5_start", "utr5_end",
           "utr3_length", "utr3_start", "utr3_end",
-          "exon_count", "exon_starts", "exon_ends"]
+          "exon_count", "exon_starts", "exon_ends", "release"]
 
 GTF_ATTR = re.compile(r'(\S+) "([^"]*)"')
 GFF_TRANSCRIPT_FEATURES = {"mRNA", "transcript", "ncRNA", "lnc_RNA", "primary_transcript",
@@ -166,8 +183,15 @@ def summarise(model):
     return row
 
 
-def scan_ensembl(path, wanted_genes):
-    """All transcripts of the wanted genes."""
+def scan_ensembl(path, wanted_genes, wanted_versions=None):
+    """All transcripts of the wanted genes, or -- for a backfill -- only named versions.
+
+    Ensembl splits the id across transcript_id and transcript_version; they are joined
+    here so the id written out is the full ENST00000477973.2, matching RefSeq's form.
+    Writing the bare accession made every downstream exact-version lookup miss and then
+    "recover" by substituting another version of the same transcript -- which is exactly
+    the silent swap this column exists to prevent.
+    """
     models = defaultdict(Model)
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -180,21 +204,25 @@ def scan_ensembl(path, wanted_genes):
             if feature not in ("exon", "CDS", "stop_codon", "transcript"):
                 continue
             attrs = parse_gtf_attrs(f[8])
-            gene_id = attrs.get("gene_id", "")
-            if gene_id not in wanted_genes:
-                continue
             tid = attrs.get("transcript_id")
             if not tid:
+                continue
+            version = attrs.get("transcript_version", "")
+            if wanted_versions is not None:
+                if f"{tid}.{version}" not in wanted_versions:
+                    continue
+            elif attrs.get("gene_id", "") not in wanted_genes:
                 continue
             m = models[tid]
             start, end = int(f[3]), int(f[4])
             if feature == "transcript":
                 m.gene_symbol = attrs.get("gene_name", "")
-                m.gene_id = gene_id
+                m.gene_id = attrs.get("gene_id", "")
                 m.biotype = attrs.get("transcript_biotype", "")
                 m.chrom = f[0]
                 m.strand = f[6]
-                m.version = attrs.get("transcript_version", "")
+                m.version = version
+                m.transcript_id = f"{tid}.{version}" if version else tid
             elif feature == "exon":
                 m.exons.append((start, end))
             else:
@@ -203,7 +231,7 @@ def scan_ensembl(path, wanted_genes):
     return models
 
 
-def scan_refseq(path, wanted_transcripts):
+def scan_refseq(path, wanted_transcripts, wanted_versions=None):
     """Only the named accessions, keyed by locus.
 
     Keyed by the GFF row ID rather than the accession: pseudoautosomal genes are annotated
@@ -229,7 +257,10 @@ def scan_refseq(path, wanted_transcripts):
                 continue  # scaffolds and alt loci are out of scope
             if feature in GFF_TRANSCRIPT_FEATURES:
                 tid = attrs.get("transcript_id", "")
-                if tid.split(".")[0] not in wanted_transcripts:
+                if wanted_versions is not None:
+                    if tid not in wanted_versions:
+                        continue
+                elif tid.split(".")[0] not in wanted_transcripts:
                     continue
                 row_id = attrs.get("ID", "")
                 id_to_parent[row_id] = row_id
@@ -261,11 +292,22 @@ def load_protein_lengths(assembly, source):
     if not os.path.exists(path):
         print(f"  [WARN] missing {path}; protein lengths unavailable", file=sys.stderr)
         return lengths
-    with open(path, encoding="utf-8") as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
-            # Keyed by the full versioned id: NM_002468.4 is 309 aa and .5 is 296 aa, so
-            # collapsing them compares a model against the wrong protein.
-            lengths[row[id_col]] = len(row["protein_sequence"] or "")
+
+    paths = [(path, id_col)]
+    if source == "refseq":
+        # Versions no release carries were fetched from NCBI; without them a backfilled
+        # model has no protein to check against.
+        paths.append((os.path.join(FILES, "annotations", "refseq_archive",
+                                   "archived_refseq_proteins.tsv"),
+                      "refseq_transcript_id"))
+    for table, column in paths:
+        if not os.path.exists(table):
+            continue
+        with open(table, encoding="utf-8") as fh:
+            for row in csv.DictReader(fh, delimiter="\t"):
+                # Keyed by the full versioned id: NM_002468.4 is 309 aa and .5 is 296 aa,
+                # so collapsing them compares a model against the wrong protein.
+                lengths.setdefault(row[column], len(row["protein_sequence"] or ""))
     return lengths
 
 
@@ -295,6 +337,94 @@ def collect_refseq_ids(universe_genes):
     return wanted
 
 
+# Files scanned for the exact transcript versions an isoform list names, tagged with the
+# assembly the list is written against. The tag matters: nearly every gene is annotated on
+# both builds at different versions, so an untagged scan reports a GRCh38 list's version as
+# "missing from GRCh37" for ~1,000 transcripts that were never meant to be there.
+# "ANY" is for lists that name a version without committing to a build.
+PANEL_FILE = os.path.join(FILES, "isoform", "clinical", "output",
+                          "combined_gene_panels_final.tsv")
+HARM_ISO = os.path.join(FILES, "harmonized", "isoform")
+VERSION_SOURCES = [
+    # (path, assembly, columns or None for "every transcript-shaped column")
+    (PANEL_FILE, "GRCh38", ["forte_h38_refseq", "forte_h38_ensembl"]),
+    (PANEL_FILE, "GRCh37", ["clinical_refseq", "lv7_dmp_isoform_refseq",
+                            "lv7_dmp_isoform_ensembl", "access_heme_refseq",
+                            "access_heme_ensembl", "access_heme_v1_variants_refseq",
+                            "access_heme_v2_variants_refseq", "access_v2_refseq",
+                            "msk_access_refseq", "germline_outside_protein_refseq",
+                            "forte_h19_refseq", "forte_h19_ensembl"]),
+    (os.path.join(HARM_ISO, "isoform_overrides_at_mskcc_grch37.txt"), "GRCh37",
+     ["refseq_id", "enst_id"]),
+    (os.path.join(HARM_ISO, "isoform_overrides_at_mskcc_grch38.txt"), "GRCh38",
+     ["refseq_id", "enst_id"]),
+    (os.path.join(HARM_ISO, "clinical", "dmp_isoform_merged_overrides.txt"), "GRCh37",
+     ["dmp_refseq_id"]),
+    (os.path.join(HARM_ISO, "MANE.GRCh38.v1.2.summary.txt"), "GRCh38",
+     ["RefSeq_nuc", "Ensembl_nuc"]),
+    (os.path.join(FILES, "annotations", "oncokb", "output", "oncokb_genes_merged.tsv"),
+     "GRCh37", ["GRCh37 Isoform", "GRCh37 RefSeq"]),
+    (os.path.join(FILES, "annotations", "oncokb", "output", "oncokb_genes_merged.tsv"),
+     "GRCh38", ["GRCh38 Isoform", "GRCh38 RefSeq"]),
+]
+# Genome Nexus keeps the accession and its version in adjacent columns.
+GENOME_NEXUS = [
+    (os.path.join(HARM_ISO, f"genome_nexus_canonical_transcripts_per_hgnc_{b}.txt"), a)
+    for b, a in (("grch37", "GRCh37"), ("grch38", "GRCh38"))
+]
+VERSIONED_ID = re.compile(r"^(?:ENST\d+|[NX][MR]_\d+)\.\d+$")
+
+
+def collect_referenced_versions(universe_genes):
+    """Exact transcript versions the isoform lists name, split by assembly.
+
+    A release only holds the versions current when it was cut, so this is what decides
+    whether a backfill release has to be read at all, and which versions no release here
+    can supply.
+    """
+    wanted = {"GRCh37": set(), "GRCh38": set()}
+    for path, assembly, columns in VERSION_SOURCES:
+        if not os.path.exists(path):
+            print(f"  [WARN] missing {path}", file=sys.stderr)
+            continue
+        with open(path, encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh, delimiter="\t"))
+        if not rows:
+            continue
+        has_symbol = "current_gene_symbol" in rows[0]
+        for row in rows:
+            if has_symbol and row["current_gene_symbol"] not in universe_genes:
+                continue
+            for c in columns:
+                for token in re.split(r"[;,|\s]+", (row.get(c) or "")):
+                    token = token.rstrip("*!")
+                    if VERSIONED_ID.match(token):
+                        wanted[assembly].add(token)
+    for path, assembly in GENOME_NEXUS:
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh, delimiter="\t"))
+        if not rows:
+            continue
+        pairs = [(c, f"{c}_version") for c in rows[0]
+                 if c.endswith("_transcript") and f"{c}_version" in rows[0]]
+        for row in rows:
+            if (row.get("hgnc_symbol") or "") not in universe_genes:
+                continue
+            for id_col, ver_col in pairs:
+                tid = (row.get(id_col) or "").strip()
+                version = (row.get(ver_col) or "").strip()
+                if tid.startswith("ENST") and version.isdigit():
+                    wanted[assembly].add(f"{tid}.{version}")
+    return wanted
+
+
+def releases_primary(source, assembly):
+    table = ENSEMBL_GTF if source == "ensembl" else REFSEQ_GFF
+    return table[assembly][0][0]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -309,41 +439,80 @@ def main():
     wanted_genes = {r["ensembl_gene_id"] for r in universe if r["ensembl_gene_id"]}
     universe_genes = {r["current_gene_symbol"] for r in universe}
     wanted_refseq = collect_refseq_ids(universe_genes)
+    versions_by_assembly = collect_referenced_versions(universe_genes)
     print(f"scope: {len(wanted_genes)} Ensembl genes, "
-          f"{len(wanted_refseq)} RefSeq accessions")
+          f"{len(wanted_refseq)} RefSeq accessions, exact versions named by a list: "
+          + ", ".join(f"{a} {len(v)}" for a, v in sorted(versions_by_assembly.items())))
 
     assemblies = [args.assembly] if args.assembly else ["GRCh37", "GRCh38"]
     for assembly in assemblies:
         rows, mismatches = [], []
-        for source, scanner, path, wanted in (
-                ("ensembl", scan_ensembl, ENSEMBL_GTF[assembly], wanted_genes),
-                ("refseq", scan_refseq, REFSEQ_GFF[assembly], wanted_refseq)):
-            if not os.path.exists(path):
-                print(f"  [ERROR] missing {path}", file=sys.stderr)
-                continue
-            print(f"  scanning {assembly} {source}: {os.path.basename(path)} …",
-                  flush=True)
-            models = scanner(path, wanted)
+        wanted_versions = versions_by_assembly[assembly]
+
+        def take(models, source, release, seen):
+            """Flatten scanned models into rows, skipping versions already modelled."""
             lengths = load_protein_lengths(assembly, source)
+            # Added after the scan, not during it: pseudoautosomal transcripts are
+            # annotated once on chrX and once on chrY under one accession, and both loci
+            # are wanted. Deduping is only to stop a backfill re-adding what the primary
+            # release already gave.
+            added_ids, added = set(), 0
             for key, model in models.items():
                 if not model.exons:
                     continue
                 tid = model.transcript_id or key
                 base, _, version = tid.partition(".")
+                version = version or model.version
+                full = f"{base}.{version}" if version else base
+                if full in seen:
+                    continue
+                added_ids.add(full)
                 row = summarise(model)
-                row.update({"transcript_id": tid, "transcript_base": base,
-                            "transcript_version": version or model.version,
-                            "source": source, "assembly": assembly})
-                protein_length = lengths.get(tid)
-                if protein_length is None:
-                    protein_length = lengths.get(f"{base}.{row['transcript_version']}")
+                row.update({"transcript_id": full, "transcript_base": base,
+                            "transcript_version": version, "source": source,
+                            "assembly": assembly, "release": release})
+                protein_length = lengths.get(full)
                 row["protein_length"] = protein_length if protein_length is not None else ""
                 if protein_length and row["cds_length"]:
                     # CDS covers the stop codon, so it should be 3 * (aa + 1).
                     if row["cds_length"] != 3 * (protein_length + 1):
-                        mismatches.append((tid, row["cds_length"], protein_length))
+                        mismatches.append((full, row["cds_length"], protein_length))
                 rows.append(row)
-            print(f"    {len(models)} transcripts")
+                added += 1
+            seen.update(added_ids)
+            return added
+
+        for source, scanner, releases, wanted in (
+                ("ensembl", scan_ensembl, ENSEMBL_GTF[assembly], wanted_genes),
+                ("refseq", scan_refseq, REFSEQ_GFF[assembly], wanted_refseq)):
+            seen = set()
+            prefix = "ENST" if source == "ensembl" else None
+            for position, (release, path) in enumerate(releases):
+                if not os.path.exists(path):
+                    level = "ERROR" if position == 0 else "note"
+                    print(f"  [{level}] missing {path}",
+                          file=sys.stderr if position == 0 else sys.stdout)
+                    continue
+                if position == 0:
+                    print(f"  scanning {assembly} {source}: {release} "
+                          f"({os.path.basename(path)}) …", flush=True)
+                    models = scanner(path, wanted)
+                else:
+                    # Backfill: only the versions a list named and the primary lacks.
+                    outstanding = {v for v in wanted_versions - seen
+                                   if (v.startswith("ENST") if prefix
+                                       else not v.startswith("ENST"))}
+                    if not outstanding:
+                        continue
+                    print(f"  backfilling {assembly} {source} from {release}: "
+                          f"{len(outstanding)} version(s) not in the primary release …",
+                          flush=True)
+                    models = scanner(path, wanted, wanted_versions=outstanding)
+                added = take(models, source, release, seen)
+                print(f"    {added} transcripts")
+
+        modelled_ids = {r["transcript_id"] for r in rows}
+        still_missing = sorted(v for v in wanted_versions if v not in modelled_ids)
 
         rows.sort(key=lambda r: (r["gene_symbol"], r["source"], r["transcript_id"]))
         out = os.path.join(OUT_DIR, f"transcript_models_{assembly.lower()}.tsv")
@@ -353,8 +522,17 @@ def main():
             writer.writeheader()
             writer.writerows(rows)
         coding = sum(1 for r in rows if r["cds_length"])
+        backfilled = sum(1 for r in rows if r["release"] != releases_primary(r["source"],
+                                                                            assembly))
         print(f"  wrote {os.path.relpath(out, ROOT)}: {len(rows)} transcripts "
-              f"({coding} coding)")
+              f"({coding} coding, {backfilled} from a backfill release)")
+        if still_missing:
+            # Not a failure: a GRCh38 list naming a version that only ever existed on
+            # GRCh37 has no model to find, and saying so is the point.
+            print(f"  [note] {len(still_missing)} version(s) named by a {assembly} "
+                  f"list that no {assembly} release here carries:")
+            print("           " + ", ".join(still_missing[:20])
+                  + (" …" if len(still_missing) > 20 else ""))
         if mismatches:
             # Categorised, because the bulk are expected: Ensembl carries many fragment
             # transcripts whose CDS is explicitly incomplete. Only the last category means

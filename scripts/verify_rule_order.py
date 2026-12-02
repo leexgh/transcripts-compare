@@ -81,6 +81,21 @@ def keeps(reference, candidate, positions):
     return good, len(positions) - good
 
 
+def newest_by_base(rows):
+    """One row per accession, the highest version. Several versions of one accession can
+    now be modelled, and a plain dict comprehension let sort order decide which won --
+    string order, so ENST...9 beat ENST...10."""
+    out = {}
+    for row in rows:
+        base = row["transcript_base"]
+        _, _, version = (row.get("transcript_id") or "").partition(".")
+        version = int(version) if version.isdigit() else 0
+        kept = out.get(base)
+        if kept is None or version > kept[0]:
+            out[base] = (version, row)
+    return {base: row for base, (_, row) in out.items()}
+
+
 def main():
     overrides = read_tsv(os.path.join(HARM, "isoform",
                                       "isoform_overrides_at_mskcc_grch38.txt"))
@@ -95,10 +110,10 @@ def main():
     panel = {r["current_gene_symbol"]: r
              for r in read_tsv(os.path.join(FILES, "isoform", "clinical", "output",
                                             "combined_gene_panels_final.tsv"))}
-    summary = {r["transcript_base"]: r
-               for r in read_tsv(os.path.join(
-                   OUT_DIR, "transcript_annotation_summary_grch38.tsv"), False)
-               if r.get("source") == "ensembl"}
+    summary = newest_by_base(
+        r for r in read_tsv(os.path.join(
+            OUT_DIR, "transcript_annotation_summary_grch38.tsv"), False)
+        if r.get("source") == "ensembl")
     gtex = {}
     for r in read_tsv(os.path.join(FILES, "annotations", "gtex",
                                    "gtex_transcript_expression_grch38.tsv"), False):

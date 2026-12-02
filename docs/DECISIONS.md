@@ -49,6 +49,79 @@ transcripts fell from 11 to 3, and genes carrying any warning from 49 to 24.
 
 ---
 
+## A0b. The same bug in the exon models, found by looking at the tracks
+
+Keying on the accession was fixed for proteins first; the **exon models** were still looked
+up the same way. The question that exposed it: MYD88's `NM_002468.4` and `ENST00000396334.3`
+encode the identical 309 aa protein, so why were they drawn at different lengths?
+
+Because `NM_002468.4` was being drawn with `NM_002468.5`'s structure — 40 bp of 5' UTR and
+an 891 bp CDS (296 aa) against the 184 bp and 930 bp (309 aa) that are actually its own.
+The track, the UTR and CDS figures, the codon count and the baitset and ClinVar counts all
+described a different transcript than the protein did.
+
+Three causes, all fixed:
+
+1. **Ensembl model rows carried unversioned ids.** Ensembl splits the id across
+   `transcript_id` and `transcript_version`; only the first was written out. Every
+   exact-version lookup therefore missed and "recovered" by substituting another version —
+   1,879 Ensembl transcripts were marked as substituted when the model was in fact their
+   own. Ids are now joined into the full `ENST00000477973.2` form.
+
+2. **Only one release was read per assembly.** A release holds only the versions current
+   when it was cut. NCBI re-annotated GRCh37.p13 with a later annotation release, so the
+   GCF file carries `NM_002468.5` while the *original* p13 release — the one the clinical
+   lists were written against — carries `.4`. The builder now reads a primary release plus
+   backfills (GRCh37: p13 current, p13 original, p10; GRCh38: p14, p12; Ensembl 111 then
+   116), consulting a backfill only for versions the primary lacks, and records which
+   release each model came from in a new `release` column, shown on the gene page.
+   **1,147 transcripts** now get their own model instead of a substitute — 638 of the
+   GRCh37 ones come from the original p13 release, which says plainly that the clinical
+   lists were curated against it.
+
+3. **Annotation summaries were keyed by accession too.** ClinVar, baitset and germline
+   counts are computed per exon model, so with several versions modelled, whichever row
+   sorted last decided the counts shown for all of them. Now keyed by exact version, with
+   the accession only as a fallback. The same latent hazard in `verify_rule_order.py` and
+   `audit_canonical_picks.py` was made deterministic (highest numeric version wins; string
+   order had put `ENST…9` above `ENST…10`).
+
+Result: transcripts drawn with a substituted model fell from **2,553 to 26**, and those
+where the substitute encodes a *different protein* from **21 to 3**. MYD88's `NM_002468.4`
+and `ENST00000396334.3` are now byte-identical in geometry, as they should be.
+
+**The 3 that remain cannot be fixed from the files here**, and their warning now says so
+rather than claiming no model exists:
+
+| transcript | slot | drawn as | why |
+|---|---|---|---|
+| `NM_015409.3` (EP400) | GRCh37 | `.5`, 3123 aa vs 3122 | predates every release on disk |
+| `NM_012234.5` (RYBP) | GRCh38 | `.7`, 218 aa vs 228 | version only ever annotated on GRCh37 |
+| `NM_002528.5` (NTHL1) | GRCh38 | `.7`, 304 aa vs 312 | version only ever annotated on GRCh37 |
+
+The last two are a curation artefact worth a look: `isoform_overrides_at_mskcc_grch38.txt`
+pairs a GRCh38 ENST with a RefSeq version that only existed on GRCh37. Across both builds,
+**58 GRCh37 and 133 GRCh38 named versions** have no release here that carries them; the
+builder now lists them.
+
+**Not applied:** fetching the missing versions' genomic annotation from NCBI. The archived
+GenBank records give transcript-coordinate features only, so placing them on the genome
+would mean aligning them — a different kind of work, and for three transcripts the honest
+warning is worth more than a derived model.
+
+### A0c. Models that disagree with their own protein record
+
+Separately from substitution, four transcripts are modelled from the release that
+annotates that exact version, and the model still spells a different number of residues
+than the protein record: `NM_022148.2` (CRLF2, 263 aa modelled vs 371 recorded — CRLF2 is
+pseudoautosomal and its GRCh37 alignment is truncated), `NM_012234.5` (RYBP, 218 vs 228,
+and `.7` does the same), and off-by-one stop-codon differences in `ENST00000602836.1`
+(BIVM-ERCC5) and `ENST00000383070.1` (SRY). These now carry a `model_protein_disagreement`
+warning: genomic and protein positions may not correspond for them. **Needs a human
+check** — RYBP's 228 aa matches UniProt, so the genomic CDS looks like the wrong one.
+
+---
+
 ## A. Bugs found in source data
 
 ### A1. Cancer hotspots GRCh37 cites the wrong transcript for two genes

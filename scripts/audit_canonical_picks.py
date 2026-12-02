@@ -117,6 +117,21 @@ def protein_diff_count(a, b):
     return max(len(a), len(b)) - matched
 
 
+def newest_by_base(rows):
+    """One row per accession, the highest version. Several versions of one accession can
+    now be modelled, and a plain dict comprehension let sort order decide which won --
+    string order, so ENST...9 beat ENST...10."""
+    out = {}
+    for row in rows:
+        base = row["transcript_base"]
+        _, _, version = (row.get("transcript_id") or "").partition(".")
+        version = int(version) if version.isdigit() else 0
+        kept = out.get(base)
+        if kept is None or version > kept[0]:
+            out[base] = (version, row)
+    return {base: row for base, (_, row) in out.items()}
+
+
 def main():
     overrides = read_tsv(OVERRIDES)
     mane_rows = read_tsv(MANE)
@@ -135,7 +150,7 @@ def main():
         status = "select" if r["MANE_status"] == "MANE Select" else "plus_clinical"
         mane_by_gene[r["current_gene_symbol"]][status] = r["Ensembl_nuc"]
 
-    model_by_base = {r["transcript_base"]: r for r in models if r["source"] == "ensembl"}
+    model_by_base = newest_by_base(r for r in models if r["source"] == "ensembl")
     summary_by_base = {r["transcript_base"]: r for r in summary_rows
                        if r.get("source") == "ensembl"}
     gtex_by_base = {}
