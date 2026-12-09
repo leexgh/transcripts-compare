@@ -314,27 +314,53 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
                 <line x1={first} y1={rowY + 10} x2={last} y2={rowY + 10}
                       stroke={isHighlighted ? '#1d4ed8' : '#94a3b8'} strokeWidth={1} />
                 {exons.map(([s, e], i) => {
-                  const x1 = scale.toXClamped(s), x2 = scale.toXClamped(e)
-                  const coding = cdsStart !== null && cdsEnd !== null
-                    && e >= cdsStart && s <= cdsEnd
-                  // UTR drawn thinner, the usual genome-browser convention
-                  const h = coding ? 14 : 8
+                  // Each exon is split AT the CDS boundaries, not classified as a whole.
+                  // Deciding one height per exon drew AR's exon 8 -- 156 bp of CDS
+                  // followed by 6,778 bp of 3' UTR -- as entirely coding, and every
+                  // coding transcript in the set has at least one such mixed exon.
+                  const segs: { s: number; e: number; coding: boolean }[] = []
+                  if (cdsStart === null || cdsEnd === null) {
+                    segs.push({ s, e, coding: false })
+                  } else {
+                    if (s < cdsStart) segs.push({ s, e: Math.min(e, cdsStart - 1), coding: false })
+                    const ls = Math.max(s, cdsStart), le = Math.min(e, cdsEnd)
+                    if (ls <= le) segs.push({ s: ls, e: le, coding: true })
+                    if (e > cdsEnd) segs.push({ s: Math.max(s, cdsEnd + 1), e, coding: false })
+                  }
+                  const bp = (x: { s: number; e: number }) => x.e - x.s + 1
+                  const codingBp = segs.filter(x => x.coding).reduce((n, x) => n + bp(x), 0)
+                  // Which UTR a flank is depends on the strand: the low-coordinate end is
+                  // 5' on the plus strand and 3' on the minus.
+                  const flank = (x: { s: number; e: number }) =>
+                    (x.s < (cdsStart ?? 0)) === (t.strand !== '-') ? "5′ UTR" : "3′ UTR"
+                  const parts = segs.map(x =>
+                    `${bp(x).toLocaleString()} bp ${x.coding ? 'coding' : flank(x)}`)
                   return (
-                    <rect
+                    <g
                       key={i}
-                      x={Math.min(x1, x2)}
-                      y={rowY + 10 - h / 2}
-                      width={Math.max(Math.abs(x2 - x1), 2)}
-                      height={h}
-                      fill={isHighlighted ? '#2563eb' : '#64748b'}
                       onMouseEnter={ev => showTip(ev, [
                         `${stripMark(t.id)} exon ${i + 1} of ${exons.length}`,
                         `chr${chrom}:${s.toLocaleString()}–${e.toLocaleString()}`,
-                        `${(e - s + 1).toLocaleString()} bp · ${coding ? 'coding' : 'UTR'}`,
+                        `${(e - s + 1).toLocaleString()} bp · ${parts.join(' + ')}`,
                         t.assembly === 'GRCh37' ? 'lifted from GRCh37' : '',
                       ].filter(Boolean))}
                       onMouseLeave={() => setTip(null)}
-                    />
+                    >
+                      {segs.map((seg, j) => {
+                        const x1 = scale.toXClamped(seg.s), x2 = scale.toXClamped(seg.e)
+                        const h = seg.coding ? 14 : 8
+                        return (
+                          <rect
+                            key={j}
+                            x={Math.min(x1, x2)}
+                            y={rowY + 10 - h / 2}
+                            width={Math.max(Math.abs(x2 - x1), seg.coding && codingBp ? 2 : 1)}
+                            height={h}
+                            fill={isHighlighted ? '#2563eb' : '#64748b'}
+                          />
+                        )
+                      })}
+                    </g>
                   )
                 })}
               </g>
