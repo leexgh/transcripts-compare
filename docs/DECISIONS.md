@@ -117,8 +117,22 @@ than the protein record: `NM_022148.2` (CRLF2, 263 aa modelled vs 371 recorded â
 pseudoautosomal and its GRCh37 alignment is truncated), `NM_012234.5` (RYBP, 218 vs 228,
 and `.7` does the same), and off-by-one stop-codon differences in `ENST00000602836.1`
 (BIVM-ERCC5) and `ENST00000383070.1` (SRY). These now carry a `model_protein_disagreement`
-warning: genomic and protein positions may not correspond for them. **Needs a human
-check** â€” RYBP's 228 aa matches UniProt, so the genomic CDS looks like the wrong one.
+warning: genomic and protein positions may not correspond for them.
+
+**RYBP is resolved, and neither number is wrong.** It is not version specific either:
+`NM_012234` `.5`, `.6` and `.7` share the same four coding blocks (657 bp) and the same
+`NP_036366.3`, so the clinical interval_list's coordinates cannot identify a version and
+the earlier attribution to `.5` was arbitrary. RefSeq flags the cause on the mRNA row:
+*"The RefSeq transcript has 5 substitutions, 2 non-frameshifting indels and aligns at 95%
+coverage compared to this genomic sequence"*, with `exception=annotated by transcript or
+proteomic data` and `partial=true`. The mRNA's CDS is 3 x (228 + 1) = 687 bp; the
+reference carries only 657 bp of it, so the missing 30 bp = 10 codons are those indels.
+The genome-anchored view gives 218 coding residues and the transcript translates to
+228 aa; both are correct answers to different questions, and the refFlat-derived
+interval_list's 219 is right for what it represents.
+
+SRY was a different story and is now fixed -- see A0e, an overlapping stop codon counted
+twice rather than a real conflict.
 
 ---
 
