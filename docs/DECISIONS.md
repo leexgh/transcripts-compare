@@ -119,17 +119,19 @@ and `.7` does the same), and off-by-one stop-codon differences in `ENST000006028
 (BIVM-ERCC5) and `ENST00000383070.1` (SRY). These now carry a `model_protein_disagreement`
 warning: genomic and protein positions may not correspond for them.
 
-**RYBP is resolved, and neither number is wrong.** It is not version specific either:
+**RYBP is resolved, and neither number is wrong.** It is not version specific:
 `NM_012234` `.5`, `.6` and `.7` share the same four coding blocks (657 bp) and the same
-`NP_036366.3`, so the clinical interval_list's coordinates cannot identify a version and
-the earlier attribution to `.5` was arbitrary. RefSeq flags the cause on the mRNA row:
-*"The RefSeq transcript has 5 substitutions, 2 non-frameshifting indels and aligns at 95%
-coverage compared to this genomic sequence"*, with `exception=annotated by transcript or
-proteomic data` and `partial=true`. The mRNA's CDS is 3 x (228 + 1) = 687 bp; the
-reference carries only 657 bp of it, so the missing 30 bp = 10 codons are those indels.
-The genome-anchored view gives 218 coding residues and the transcript translates to
-228 aa; both are correct answers to different questions, and the refFlat-derived
-interval_list's 219 is right for what it represents.
+`NP_036366.3`, so the clinical interval_list's coordinates cannot identify a version.
+RefSeq marks the chr3 annotation `partial=true` with `end_range=72446623,.` -- the CDS is
+5'-incomplete -- and its published alignment begins at **transcript base 214**, so mRNA
+bases 1-213, containing the start codon and the first 10 codons, are not placed on the
+reference at all ("aligns at 95% coverage"). Assembling the four genomic CDS blocks gives
+657 bp translating to 218 aa, which is exactly `NP_036366.3` residues **11-228**; the
+missing N-terminus is `MTMGDKKSPT`. The genome just 5' of the annotated start reads
+`SLFPHSPLLG`, unrelated. The gene's "2 non-frameshifting indels" (`Gap=M536 I1 M1191 I3
+M2314`) are 4 bases in the 3' UTR and do not affect the protein. The genome-anchored view
+gives 218 coding residues, the transcript translates to 228 aa, and both are correct
+answers to different questions.
 
 SRY was a different story and is now fixed -- see A0e, an overlapping stop codon counted
 twice rather than a real conflict.
