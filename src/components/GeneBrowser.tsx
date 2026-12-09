@@ -16,6 +16,8 @@ interface Props {
   shard:        GeneShard
   transcripts:  TranscriptRecord[]
   highlight:    Set<string>
+  /** +1 when the page counts the stop codon as a residue. */
+  aaOffset?:    number
 }
 
 type TrackKey = 'oncokb' | 'hotspots' | 'clinvar' | 'germline' | 'baitset'
@@ -28,7 +30,7 @@ const TRACK_LABELS: Record<TrackKey, string> = {
   baitset:  'Baitset coverage',
 }
 
-export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
+export default function GeneBrowser({ shard, transcripts, highlight, aaOffset = 0 }: Props) {
   const [compress, setCompress] = useState(true)
   const [tracks, setTracks] = useState<Record<TrackKey, boolean>>({
     oncokb: true, hotspots: true, clinvar: true, germline: true, baitset: true,
@@ -149,7 +151,8 @@ export default function GeneBrowser({ shard, transcripts, highlight }: Props) {
         y: ly,
         primary: stripMark(t.id).slice(0, 24),
         secondary: `${t.assembly}${t.mane ? ` · ${maneLabel(t.mane)}` : ''}`
-          + `${t.strand ? ` · ${t.strand}` : ''}`,
+          + `${t.strand ? ` · ${t.strand}` : ''}`
+          + `${t.protein_length ? ` · ${t.protein_length + aaOffset} aa` : ''}`,
         bold: highlight.has(t.base),
       })
       ly += ROW_H + 4

@@ -91,17 +91,19 @@ interface Metric {
 
 function buildMetrics(
   shard: GeneShard, a: TranscriptRecord | undefined, b: TranscriptRecord | undefined,
-  diff: number | null, profile: TranscriptProfile,
+  diff: number | null, profile: TranscriptProfile, aaOffset: number,
 ): Metric[] {
   const ca = annotationsIn(shard, a), cb = annotationsIn(shard, b)
   const v = (t: TranscriptRecord | undefined, key: keyof TranscriptRecord) =>
     t ? (t[key] ?? '—') as string | number : '—'
   const rows: Metric[] = [
-    { label: 'Protein length (aa)', a: v(a, 'protein_length'), b: v(b, 'protein_length'), differs: false },
+    { label: aaOffset ? 'Protein length (aa, Met–Ter)' : 'Protein length (aa)',
+      a: a?.protein_length ? a.protein_length + aaOffset : '—',
+      b: b?.protein_length ? b.protein_length + aaOffset : '—', differs: false },
     { label: 'Protein differences', a: diff ?? '—', b: diff ?? '—', differs: !!diff },
     { label: 'Exon count', a: v(a, 'exon_count'), b: v(b, 'exon_count'), differs: false },
     { label: 'CDS length (bp)', a: v(a, 'cds_length'), b: v(b, 'cds_length'), differs: false },
-    { label: 'Codon count', a: v(a, 'codon_count'), b: v(b, 'codon_count'), differs: false },
+    { label: 'Codons (incl. stop)', a: v(a, 'codon_count'), b: v(b, 'codon_count'), differs: false },
     { label: "5′ UTR length (bp)", a: v(a, 'utr5_length'), b: v(b, 'utr5_length'), differs: false },
     { label: "3′ UTR length (bp)", a: v(a, 'utr3_length'), b: v(b, 'utr3_length'), differs: false },
     { label: 'OncoKB variants on transcript', a: ca.oncokb, b: cb.oncokb, differs: false },
@@ -282,9 +284,14 @@ function buildSummary(
 
 export default function GenePage() {
   const { gene } = useParams<{ gene: string }>()
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
   const listA = params.get('a') ?? DEFAULT_A
   const listB = params.get('b') ?? DEFAULT_B
+  // The clinical convention counts the whole translated reading frame, initiator Met
+  // through terminator. Protein records already include the Met, so this adds exactly
+  // one residue for the stop. Kept in the URL so a link carries the convention with it.
+  const withTer = params.get('aa') === 'ter'
+  const aaOffset = withTer ? 1 : 0
 
   const { data: index } = useVisualizerIndex()
   const { data: shard, loading, error } = useGeneShard(gene)
@@ -320,7 +327,7 @@ export default function GenePage() {
     a: txMoves(indexGene?.tx?.[stripMark(txA?.id ?? '')]),
     b: txMoves(indexGene?.tx?.[stripMark(txB?.id ?? '')]),
   }
-  const metrics = buildMetrics(shard, txA, txB, diff, profile)
+  const metrics = buildMetrics(shard, txA, txB, diff, profile, aaOffset)
   const summary = buildSummary(shard, txA, txB, diff, profile)
   const highlight = new Set([txA?.base, txB?.base].filter(Boolean) as string[])
   // Scoped to the two selected transcripts. HDAC7, for example, has a wrong-assembly
@@ -362,7 +369,24 @@ export default function GenePage() {
 
         {/* ---------- Summary ---------- */}
         <section className="rounded border bg-white p-3">
-          <h2 className="text-sm font-semibold text-gray-800">Summary</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-gray-800">Summary</h2>
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-gray-700"
+                   title="Clinical convention: count the whole reading frame, initiator Met through terminator. Protein records already include the Met, so this adds one residue for the stop codon.">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5"
+                checked={withTer}
+                onChange={ev => {
+                  const next = new URLSearchParams(params)
+                  if (ev.target.checked) next.set('aa', 'ter')
+                  else next.delete('aa')
+                  setParams(next, { replace: true })
+                }}
+              />
+              AA length includes MET and TER
+            </label>
+          </div>
           <div className="mt-1 rounded border-l-4 border-blue-500 bg-blue-50 px-3 py-2 text-sm text-gray-900">
             {summary.headline && <p className="font-medium">{summary.headline}</p>}
             {summary.lines.length > 0 && (
@@ -512,12 +536,14 @@ export default function GenePage() {
         )}
 
         <SequenceCompare
+          aaOffset={aaOffset}
           transcripts={ordered}
           initialA={txA?.id}
           initialB={txB?.id}
         />
 
-        <GeneBrowser shard={shard} transcripts={ordered} highlight={highlight} />
+        <GeneBrowser shard={shard} transcripts={ordered} highlight={highlight}
+                     aaOffset={aaOffset} />
 
         <details className="rounded border bg-white p-3">
           <summary className="cursor-pointer text-sm font-semibold text-gray-800">

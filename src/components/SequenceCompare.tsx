@@ -13,6 +13,8 @@ import AlignmentView from './AlignmentView'
  */
 
 interface Props {
+  /** +1 when the page is counting the stop codon as a residue. */
+  aaOffset?: number
   transcripts: TranscriptRecord[]
   initialA?:   string
   initialB?:   string
@@ -77,7 +79,7 @@ function cellColour(pct: number | null): string {
   return 'bg-red-100 text-red-900'
 }
 
-export default function SequenceCompare({ transcripts, initialA, initialB }: Props) {
+export default function SequenceCompare({ transcripts, initialA, initialB, aaOffset = 0 }: Props) {
   const withProtein = transcripts.filter(t => t.protein)
   const [pair, setPair] = useState<[string, string] | null>(() => {
     const a = withProtein.find(t => stripMark(t.id) === stripMark(initialA ?? ''))
@@ -132,7 +134,7 @@ export default function SequenceCompare({ transcripts, initialA, initialB }: Pro
                       <div className="max-w-[90px] truncate" title={stripMark(t.id)}>
                         {stripMark(t.id)}
                       </div>
-                      <div className="text-[9px] text-gray-400">{t.protein.length} aa</div>
+                      <div className="text-[9px] text-gray-400">{t.protein.length + aaOffset} aa</div>
                     </th>
                   ))}
                 </tr>
