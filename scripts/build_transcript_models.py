@@ -131,8 +131,26 @@ def parse_gff_attrs(blob):
     return out
 
 
+def merge(intervals):
+    """Union of the intervals, overlaps collapsed."""
+    out = []
+    for start, end in sorted(intervals):
+        if out and start <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], end)
+        else:
+            out.append([start, end])
+    return [(s, e) for s, e in out]
+
+
 def exonic_length(intervals):
-    return sum(end - start + 1 for start, end in intervals)
+    """Bases covered, counting each base once.
+
+    Merged rather than summed: Ensembl normally ships stop_codon as a feature ADJACENT to
+    the CDS, but for SRY's GRCh37 transcripts it lies INSIDE the CDS feature. Folding the
+    stop codon in and summing then counted those 3 bases twice, inflating cds_length to
+    618 against a 615 bp geometry and making a 204 aa protein look like 205.
+    """
+    return sum(end - start + 1 for start, end in merge(intervals))
 
 
 def clip(intervals, lo, hi):

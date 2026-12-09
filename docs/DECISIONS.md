@@ -163,6 +163,73 @@ baseline too.
 
 ---
 
+## A0e. An overlapping stop codon was counted twice
+
+`build_transcript_models.py` folds Ensembl's separate `stop_codon` feature into the CDS so
+`cds_length` means the same thing as RefSeq's. It then summed the intervals without
+merging them. Ensembl normally places `stop_codon` ADJACENT to the CDS, but SRY's GRCh37
+transcripts put it INSIDE:
+
+```
+CDS        2,655,030 - 2,655,644   (615 bp)
+stop_codon 2,655,030 - 2,655,032   ← the first 3 bp of that same CDS
+```
+
+so those 3 bases were counted twice. `exonic_length` now merges before summing.
+
+Scope: exactly 2 transcripts, both SRY, both GRCh37 Ensembl, both +3 bp; zero on GRCh38.
+`ENST00000383070.1` 618 -> 615 bp (204 aa, matching its protein record) and
+`ENST00000534739.2` 501 -> 498 bp (165 aa). Both now satisfy cds = 3 x (aa + 1), and SRY's
+`model_protein_disagreement` warning -- *"codes for 205 aa but its protein record is
+204 aa"* -- is gone, since it was this double-count all along. `cds_start`/`cds_end` use
+min/max so the drawn track was never affected; only `CDS length (bp)` and `Codon count`
+were inflated.
+
+### Every protein length checked against Ensembl Tark
+
+**3,595 of 3,597** transcript protein lengths in the bundle match Tark exactly, queried
+per (accession.version, assembly) through `api/transcript` -> `api/translation`. The 2
+Tark does not carry are `APC NM_000038.4` and `EP400 NM_015409.3`, the archived versions
+fetched from NCBI directly; no mismatches.
+
+Worth recording because it settles a related question: a protein length is a property of
+the sequence record, not of the coordinates, so **liftover cannot change it**. Tark returns
+the same length for both assemblies on every transcript that exists in both. What liftover
+does perturb is the drawn geometry: 6 transcripts (ARFRP1, PRB3, RECQL4, MAP3K14, GTF2I,
+CCNQ) have a 1-3 bp chain indel inside one exon, so the lifted interval is that much longer
+or shorter than the original. Sub-pixel, and not fixable without realignment.
+
+### The clinical interval_list counts the stop codon as a residue
+
+`files/annotations/refFlat.canonical_all_coding_exons_aa.interval_list` labels each coding
+exon `GENE:accession:exonN:cdsFrom-cdsTo:aaFrom-aaTo`, and its aa column is `ceil(cds/3)`
+over a CDS that **includes the terminator**. BRAF is therefore listed as aa 1-767 where the
+protein is 766 aa.
+
+Evidence: the last three bases of the CDS span, read in the transcript's orientation, are a
+stop codon in **399 of 400** randomly sampled transcripts (the one exception has a CDS
+length that is not a multiple of 3). BRAF's span reads ATG ... CAC TGA, and Tark gives
+`NP_004324.2` and `ENSP00000288602.6` as 766 aa on both assemblies, ending `...FPVH`.
+Across the 513 genes the clinical GRCh37 list covers, the file's aa maximum equals our
+protein length **+1 in 510 cases**.
+
+The 3 that differ are defects in the file or known source conflicts, not in our data:
+
+| gene | file | ours | what it is |
+|---|---|---|---|
+| MEN1 `NM_130799` | 903 bp CDS, 301 aa | 1,833 bp, 610 aa | the file's genomic intervals are right and sum to 1,833 bp, but its cds/aa labels describe only 903 bp |
+| CRLF2 `NM_022148.2` | 770 bp CDS, 256 aa | 792 bp, 371 aa | PAR gene; the file's CDS is not a multiple of 3. Tark: `NP_071431.2` = 371 aa |
+| RYBP `NM_012234.5` | 657 bp, 219 aa | 657 bp, 228 aa | same CDS; the file agrees with the genomic annotation, Tark's `NP_036366.3` says 228 aa. The genomic/transcript conflict we already flag |
+
+Two further internal inconsistencies found while checking, both worth passing back to
+whoever maintains the file: **104 transcripts** number their CDS from 4 rather than 1
+(start codon present in the interval, absent from the numbering, while the aa column still
+starts at 1), and **CDY1 `NM_004680`** starts at cds 1593 / aa 531, missing its first 530
+codons. HLA-B `NM_005514` has one exon whose cds range is 1 bp longer than its genomic
+interval. The other 18,122 transcripts are internally consistent.
+
+---
+
 ## A. Bugs found in source data
 
 ### A1. Cancer hotspots GRCh37 cites the wrong transcript for two genes
