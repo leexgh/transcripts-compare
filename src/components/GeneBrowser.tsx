@@ -342,7 +342,13 @@ export default function GeneBrowser({ shard, transcripts, highlight, aaOffset = 
                     <g
                       key={i}
                       onMouseEnter={ev => showTip(ev, [
-                        `${stripMark(t.id)} exon ${i + 1} of ${exons.length}`,
+                        // Numbered in TRANSCRIPT order, so exon 1 is the 5' exon.
+                        // exonsOn38 returns them by coordinate, which runs backwards
+                        // on the minus strand -- BRAF's exon 1 was being called 18,
+                        // the reverse of the clinical interval_list and of RefSeq.
+                        `${stripMark(t.id)} exon `
+                          + `${t.strand === '-' ? exons.length - i : i + 1}`
+                          + ` of ${exons.length}`,
                         `chr${chrom}:${s.toLocaleString()}–${e.toLocaleString()}`,
                         `${(e - s + 1).toLocaleString()} bp · ${parts.join(' + ')}`,
                         t.assembly === 'GRCh37' ? 'lifted from GRCh37' : '',

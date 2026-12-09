@@ -140,7 +140,7 @@ function buildMetrics(
   return rows
 }
 
-function PositionTable({ title, rows, labelA, labelB, buildA, buildB, extraHeader }: {
+function PositionTable({ title, rows, labelA, labelB, buildA, buildB, extraHeader, aaA, aaB }: {
   title: string
   rows: { name: string; extra: string; a: number | null; b: number | null }[]
   labelA: string
@@ -148,6 +148,11 @@ function PositionTable({ title, rows, labelA, labelB, buildA, buildB, extraHeade
   buildA?: string
   buildB?: string
   extraHeader: string
+  /** Each transcript's length under the page's AA convention, shown beside the
+   *  column it numbers against -- a stop-codon hotspot at 418 only makes sense
+   *  once you can see the protein is 417 aa, or 418 counting the terminator. */
+  aaA?: number | null
+  aaB?: number | null
 }) {
   const moved = rows.filter(r => r.a !== r.b)
   if (!moved.length) return null
@@ -159,11 +164,15 @@ function PositionTable({ title, rows, labelA, labelB, buildA, buildB, extraHeade
             <th className="px-2 py-1 font-medium">{title}</th>
             <th className="px-2 py-1 font-medium">
               Position on {labelA}
-              {buildA && <span className="ml-1 font-normal text-gray-500">({buildA})</span>}
+              {buildA && <span className="ml-1 font-normal text-gray-500">
+                ({buildA}{aaA ? `, ${aaA} aa` : ''})
+              </span>}
             </th>
             <th className="px-2 py-1 font-medium">
               Position on {labelB}
-              {buildB && <span className="ml-1 font-normal text-gray-500">({buildB})</span>}
+              {buildB && <span className="ml-1 font-normal text-gray-500">
+                ({buildB}{aaB ? `, ${aaB} aa` : ''})
+              </span>}
             </th>
             <th className="px-2 py-1 font-medium">{extraHeader}</th>
           </tr>
@@ -461,6 +470,8 @@ export default function GenePage() {
                       labelB={txB ? stripMark(txB.id) : 'B'}
                       buildA={txA?.assembly}
                       buildB={txB?.assembly}
+                      aaA={txA?.protein_length ? txA.protein_length + aaOffset : null}
+                      aaB={txB?.protein_length ? txB.protein_length + aaOffset : null}
                       extraHeader="Oncogenicity"
                     />
                   )}
@@ -477,6 +488,8 @@ export default function GenePage() {
                       labelB={txB ? stripMark(txB.id) : 'B'}
                       buildA={txA?.assembly}
                       buildB={txB?.assembly}
+                      aaA={txA?.protein_length ? txA.protein_length + aaOffset : null}
+                      aaB={txB?.protein_length ? txB.protein_length + aaOffset : null}
                       extraHeader="Tumours"
                     />
                   )}
