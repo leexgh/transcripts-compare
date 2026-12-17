@@ -74,8 +74,8 @@ function matchesAnnotation(row: Row, filter: string): boolean {
   switch (filter) {
     // Either transcript needing new numbers against the GRCh37 curated location, which
     // is what the row's tag shows -- so filtering never hides a tagged row.
-    case 'oncokb':   return a.ok[1] + a.ok[2] + b.ok[1] + b.ok[2] > 0
-    case 'hotspots': return a.hs[1] + a.hs[2] + b.hs[1] + b.hs[2] > 0
+    case 'oncokb':   return a.ok.slice(1).concat(b.ok.slice(1)).some(n => n > 0)
+    case 'hotspots': return a.hs.slice(1).concat(b.hs.slice(1)).some(n => n > 0)
     case 'clinvar-loss': return b.cv < a.cv
     case 'clinvar-gain': return b.cv > a.cv
     default:             return true

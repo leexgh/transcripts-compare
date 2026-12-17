@@ -178,29 +178,39 @@ export function annotationChanges(
   if (!a || !b) return []
   const out: AnnotationChange[] = []
 
-  // OncoKB and hotspot tags flag EITHER transcript needing new position numbers against
-  // the GRCh37 curated location. Not a single A -> B count: each transcript has its own
+  // OncoKB and hotspot tags flag EITHER transcript whose annotations differ from the
+  // GRCh37 curated location. Not a single A -> B count: each transcript has its own
   // answer against that baseline, and the two can differ.
-  const [, aShift = 0, aLost = 0] = a.ok, [, bShift = 0, bLost = 0] = b.ok
-  const [, aHsShift = 0, aHsLost = 0] = a.hs, [, bHsShift = 0, bHsLost = 0] = b.hs
+  //
+  // [preserved, shifted, lost, allele]. "allele" keeps the codon number but carries a
+  // different residue there -- HLA-A's hotspot L180 is R180 on NM_001242758.1, the same
+  // protein read from a different reference allele. It still changes when you switch
+  // transcript, so it is tagged alongside a shift rather than passed over.
   const sides = (onA: number, onB: number) =>
     onA && onB ? 'A and B' : onA ? 'A' : 'B'
   const flag = (
     code: AnnotationChange['code'], label: string,
-    onA: number, onB: number, noun: string, verb: string,
+    onA: number, onB: number, text: (where: string) => string,
   ) => {
     if (!onA && !onB) return
-    out.push({ code, label,
-               text: `${noun} ${verb} on ${sides(onA, onB)}` })
+    out.push({ code, label, text: text(sides(onA, onB)) })
   }
-  flag('oncokb_shift', 'OncoKB shift', aShift, bShift,
-       'OncoKB variants', 'need a different position number from the GRCh37 location')
-  flag('oncokb_loss', 'OncoKB lost', aLost, bLost,
-       'OncoKB variants', 'have no position at all')
-  flag('hotspot_shift', 'Hotspot shift', aHsShift, bHsShift,
-       'Cancer hotspots', 'need a different position number from the GRCh37 location')
-  flag('hotspot_loss', 'Hotspot lost', aHsLost, bHsLost,
-       'Cancer hotspots', 'have no position at all')
+  const pair = (
+    key: 'ok' | 'hs', shiftCode: AnnotationChange['code'],
+    lossCode: AnnotationChange['code'], shiftLabel: string, lossLabel: string,
+    noun: string,
+  ) => {
+    const [, aS = 0, aL = 0, aA = 0] = a[key], [, bS = 0, bL = 0, bA = 0] = b[key]
+    flag(shiftCode, shiftLabel, aS + aA, bS + bA, where => {
+      const parts: string[] = []
+      if (aS || bS) parts.push('need a different position number from the GRCh37 location')
+      if (aA || bA) parts.push('sit at the same codon but carry a different reference residue')
+      return `${noun} ${parts.join(', and others ')} on ${where}`
+    })
+    flag(lossCode, lossLabel, aL, bL, where => `${noun} have no position at all on ${where}`)
+  }
+  pair('ok', 'oncokb_shift', 'oncokb_loss', 'OncoKB shift', 'OncoKB lost', 'OncoKB variants')
+  pair('hs', 'hotspot_shift', 'hotspot_loss', 'Hotspot shift', 'Hotspot lost', 'Cancer hotspots')
 
   // ClinVar is a count of variants inside each transcript's exons, so a delta between A
   // and B is the whole story and the number is worth showing.

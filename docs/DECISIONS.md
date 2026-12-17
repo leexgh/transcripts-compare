@@ -186,6 +186,62 @@ file.
 
 ---
 
+## A0g. A reference-allele difference is still a change, and is tagged as one
+
+A0f stopped calling HLA-A's `L180` lost, but then it counted as *preserved* -- the codon
+number is unchanged -- so the gene lost its tag entirely. That is the wrong end of the
+stick: switching to `NM_001242758.1` does change something about that hotspot, just not
+its number.
+
+The per-transcript profile now has **four exclusive buckets**,
+`[preserved, shifted, lost, allele]`. "allele" keeps the codon number but carries a
+different residue there. It is tagged under the existing **Hotspot shift** / **OncoKB
+shift** labels, appears in the gene table, in the top-of-page summary, and in the
+comparison table, with wording that says which it is:
+
+* tag -- *"Cancer hotspots sit at the same codon but carry a different reference residue
+  on A"*
+* summary -- *"A has a different residue there · B keeps it"*
+* table -- *"1 different residue of 1"*
+
+Three genes are affected: HLA-A (hotspot `L180`), BRCA2 (`V2466A`) and PMS2 (`K541E`).
+The Annotation filters use the same condition, so a filtered row always carries its tag.
+Invariant re-checked: "on transcript" now equals preserved + shifted + allele across all
+7,230 transcript/annotation pairs.
+
+## A0h. AKR7L had no protein at all, and needed no download
+
+Eight of the remaining "lost" placements were AKR7L's four cancer hotspots on two
+transcripts, and the cause was not a lost position but **no protein sequence to measure
+against** -- "not evaluable" reported as "lost".
+
+`ensembl_transcripts_{grch37,grch38}.tsv` come from `pipeline/build_gene_set.py`, which
+walks a 19k-gene `gene_set.tsv`. The visualiser's universe is assembled from the isoform
+lists *afterwards*, so a gene that entered through one of those lists but is absent from
+`gene_set.tsv` gets no row at all. AKR7L is `polymorphic_pseudogene` on GRCh37 and
+`protein_coding_LoF` on GRCh38, so it never made the gene set -- yet Genome Nexus and the
+MSKCC GRCh38 list both name its transcripts, and four hotspots sit on them.
+
+Both proteins were **already in the Ensembl pep FASTA on disk**; the tables simply never
+looked. `scripts/backfill_ensembl_proteins.py` appends rows for any universe gene missing
+from the tables, reading the GTF for ENST->ENSP and the pep FASTA for the sequence.
+Nothing is downloaded and rerunning is a no-op.
+
+Recovered: `ENST00000420396.2` 153 aa and `ENST00000429712.5` 331 aa (plus
+`ENST00000457194` on both builds). Both check out against their own models --
+462 bp = 3 x (153 + 1) and 996 bp = 3 x (331 + 1).
+
+AKR7L now reads honestly: the GRCh37 transcript holds all four hotspots at their curated
+numbers, and the 331 aa GRCh38 transcript shifts every one of them by +178 -- a real
+finding that was invisible while the gene had no protein.
+
+Lost placements fell from 43 to **35**. The five universe genes still absent from the
+Ensembl tables -- H3P6, MIR17HG, RMRP, TMSB4XP8, MAP3K14 -- have no CDS in those releases,
+so there is nothing to recover and no protein is the right answer. Of the 18 app
+transcripts with no protein, AKR7L's two were the only ones that have a CDS.
+
+---
+
 ## A0d. Shift is measured against the GRCh37 curated location
 
 Changed on request, replacing the earlier A -> B movement metric. The question the gene

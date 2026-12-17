@@ -270,13 +270,16 @@ def in_reference_frame(record, label, proteins):
 
 
 def outcome_vs_reference(records, transcript_id):
-    """{preserved, shifted, lost} for one transcript against the GRCh37 baseline.
+    """{preserved, shifted, lost, allele} for one transcript against the GRCh37 baseline.
 
-    "shifted" is the thing being counted: an annotation that needs a NEW number on this
-    transcript because its codon is not the one GRCh37 lists it at. "lost" has no codon
-    on this transcript at all.
+    Four exclusive buckets. "shifted" is an annotation that needs a NEW number on this
+    transcript because its codon is not the one GRCh37 lists it at; "lost" has no codon
+    at all; "allele" keeps the number but the codon carries a different residue, because
+    the two records are different reference alleles of one protein (HLA-A's L180 is R180
+    on NM_001242758.1). An allele difference is still something that changes when you
+    switch transcript, so it is reported rather than folded into "preserved".
     """
-    preserved = shifted = lost = total = 0
+    preserved = shifted = lost = allele = total = 0
     for record in records:
         reference = record.get("reference_position")
         if reference is None:
@@ -285,11 +288,14 @@ def outcome_vs_reference(records, transcript_id):
         placed = (record.get("placed") or {}).get(transcript_id)
         if placed is None:
             lost += 1
-        elif placed == reference:
-            preserved += 1
-        else:
+        elif placed != reference:
             shifted += 1
-    return {"preserved": preserved, "shifted": shifted, "lost": lost, "total": total}
+        elif (record.get("allele_diff") or {}).get(transcript_id):
+            allele += 1
+        else:
+            preserved += 1
+    return {"preserved": preserved, "shifted": shifted, "lost": lost,
+            "allele": allele, "total": total}
 
 
 def record_key(versioned_id, assembly, slot):
@@ -1055,6 +1061,8 @@ def main():
                                  record.get("protein_change") or record.get("residue")
                                  or f"{expected_aa}{position}",
                                  expected_aa, seq[at - 1], at))
+                            record.setdefault("allele_diff", {})[t["id"]] = (
+                                f"{expected_aa}{at}\u2192{seq[at - 1]}{at}")
 
         # ---- pairwise protein differences ----
         # Pairs are keyed by the FULL versioned id on both sides. Keying by accession
@@ -1175,10 +1183,12 @@ def main():
                 t["id"]: {
                     "ok": [t["oncokb_positions"]["preserved"],
                            t["oncokb_positions"]["shifted"],
-                           t["oncokb_positions"]["lost"]],
+                           t["oncokb_positions"]["lost"],
+                           t["oncokb_positions"]["allele"]],
                     "hs": [t["hotspots_positions"]["preserved"],
                            t["hotspots_positions"]["shifted"],
-                           t["hotspots_positions"]["lost"]],
+                           t["hotspots_positions"]["lost"],
+                           t["hotspots_positions"]["allele"]],
                     "cv": int(t["clinvar_path_lp_coding"] or 0),
                 }
                 for t in transcripts

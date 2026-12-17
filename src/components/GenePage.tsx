@@ -68,15 +68,17 @@ function annotationsIn(shard: GeneShard, t: TranscriptRecord | undefined) {
   return { clinvar, oncokb, hotspots, germline }
 }
 
-type Movement = { preserved: number; shifted: number; lost: number; total: number }
+type Movement = { preserved: number; shifted: number; lost: number; allele: number; total: number }
 /** One transcript measured against the GRCh37 curated locations, for each of A and B. */
 type TranscriptProfile = { a?: TxMoves; b?: TxMoves }
 type TxMoves = { ok: Movement; hs: Movement }
 
 /** The index stores [preserved, shifted, lost] per transcript; total is their sum. */
-function toMovement(triple: number[] | undefined): Movement {
-  const [preserved = 0, shifted = 0, lost = 0] = triple ?? []
-  return { preserved, shifted, lost, total: preserved + shifted + lost }
+function toMovement(counts: number[] | undefined): Movement {
+  // [preserved, shifted, lost, allele] -- the fourth bucket keeps the codon number but
+  // carries a different reference residue there.
+  const [preserved = 0, shifted = 0, lost = 0, allele = 0] = counts ?? []
+  return { preserved, shifted, lost, allele, total: preserved + shifted + lost + allele }
 }
 function txMoves(entry: { ok: number[]; hs: number[] } | undefined): TxMoves | undefined {
   return entry ? { ok: toMovement(entry.ok), hs: toMovement(entry.hs) } : undefined
@@ -124,15 +126,18 @@ function buildMetrics(
   // GRCh37 clinical transcript normally reads "all unchanged" and a GRCh38 one does not.
   const against = (m: Movement | undefined) => {
     if (!m || m.total === 0) return '—'
-    if (!m.shifted && !m.lost) return `all ${m.total} unchanged`
-    return [m.shifted ? `${m.shifted} shifted` : '', m.lost ? `${m.lost} lost` : '']
+    if (!m.shifted && !m.lost && !m.allele) return `all ${m.total} unchanged`
+    return [m.shifted ? `${m.shifted} shifted` : '',
+            m.lost ? `${m.lost} lost` : '',
+            m.allele ? `${m.allele} different residue` : '']
       .filter(Boolean).join(', ') + ` of ${m.total}`
   }
   const push = (label: string, key: 'ok' | 'hs') => {
     const ma = profile.a?.[key], mb = profile.b?.[key]
     rows.push({
       label, a: against(ma), b: against(mb),
-      differs: (ma?.shifted ?? 0) + (ma?.lost ?? 0) !== (mb?.shifted ?? 0) + (mb?.lost ?? 0),
+      differs: (ma?.shifted ?? 0) + (ma?.lost ?? 0) + (ma?.allele ?? 0)
+               !== (mb?.shifted ?? 0) + (mb?.lost ?? 0) + (mb?.allele ?? 0),
     })
   }
   push('OncoKB variants moved (based on GRCh37 OncoKB)', 'ok')
@@ -243,9 +248,14 @@ function buildSummary(
   const side = (name: string, m: Movement | undefined) => {
     if (!m || !m.total) return `${name} —`
     const one = m.total === 1
-    if (!m.shifted && !m.lost) return `${name} keeps ${one ? 'it' : `all ${m.total}`}`
+    if (!m.shifted && !m.lost && !m.allele) {
+      return `${name} keeps ${one ? 'it' : `all ${m.total}`}`
+    }
     const bits = [m.shifted ? `shifts ${one ? 'it' : m.shifted}` : '',
-                  m.lost ? `loses ${one ? 'it' : m.lost}` : ''].filter(Boolean)
+                  m.lost ? `loses ${one ? 'it' : m.lost}` : '',
+                  m.allele ? (one ? 'has a different residue there'
+                                    : `has a different residue at ${m.allele}`) : '',
+                 ].filter(Boolean)
     return `${name} ${bits.join(', ')}${one ? '' : ` of ${m.total}`}`
   }
   const annotation = (key: 'ok' | 'hs', label: string) => {

@@ -11,6 +11,7 @@ python3 scripts/build_refseq_version_index.py   #             -> files/output/re
 python3 scripts/rebuild_gene_panels.py          # pre-step 6  -> files/isoform/clinical/output/
 python3 scripts/build_gene_universe.py          #             -> files/output/gene_universe.tsv
 python3 scripts/fetch_gtex_expression.py        # pre-step 5  -> files/annotations/gtex/   (~15 min, cached)
+python3 scripts/backfill_ensembl_proteins.py   # pre-step 3b -> fills Ensembl protein gaps
 python3 scripts/build_transcript_models.py      # pre-step 4  -> files/output/transcript_models_*.tsv
 #   reads a primary annotation release per assembly plus backfill releases, consulted only
 #   for transcript versions the primary lacks; records the release in a `release` column
