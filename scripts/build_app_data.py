@@ -218,9 +218,27 @@ def mapped_position(anchor, candidate, position, cache):
     key = (id(anchor), id(candidate))
     mapping = cache.get(key)
     if mapping is None:
+        blocks = SequenceMatcher(None, anchor, candidate,
+                                 autojunk=False).get_matching_blocks()
+        block_matches = sum(bl.size for bl in blocks)
+        # Two sequences of the same length that differ only by substitutions align
+        # residue-for-residue, and a position sitting ON a substitution has no matching
+        # block -- so the block alignment reports it as having no counterpart at all.
+        # HLA-A is the case: NM_001242758.1 and ENST00000376809 are different ALLELES of
+        # one 365 aa protein, 15 substitutions apart, and hotspot L180 lands on one of
+        # them. Codon 180 plainly exists there, it just carries R instead of L.
+        #
+        # Identity is used only when it explains at least as many residues as the block
+        # alignment does, so a pair whose equal length comes from compensating indels
+        # still goes through SequenceMatcher.
+        if len(anchor) == len(candidate):
+            identity_matches = sum(1 for x, y in zip(anchor, candidate) if x == y)
+            if identity_matches >= block_matches:
+                mapping = {i + 1: i + 1 for i in range(len(anchor))}
+                cache[key] = mapping
+                return mapping.get(position)
         mapping = {}
-        for bl in SequenceMatcher(None, anchor, candidate,
-                                  autojunk=False).get_matching_blocks():
+        for bl in blocks:
             for k in range(bl.size):
                 mapping[bl.a + k + 1] = bl.b + k + 1
         cache[key] = mapping
@@ -974,6 +992,7 @@ def main():
         }
 
         map_cache = {}
+        allele_differences = []
 
         # Where each annotation lands on EVERY transcript of the gene, both builds, so
         # the gene page can show a position table for whichever pair is selected without
@@ -1009,6 +1028,33 @@ def main():
                 record["reference_position"] = (
                     mapped_position(anchor, ref_seq, position, map_cache)
                     if ref_seq and ref_seq != anchor else position)
+                # The codon exists but carries a different residue. Worth saying out
+                # loud rather than leaving the reader to wonder why a hotspot named for
+                # one amino acid sits on another: it means the two records are different
+                # reference alleles, not different isoforms.
+                # Narrow on purpose: only where the ANCHOR really does carry the named
+                # residue at that codon and the candidate is the same length, so the two
+                # are the same protein read from different reference alleles. Comparing
+                # residues in general would re-report every case where OncoKB's own
+                # numbering does not match its declared transcript, which has its own
+                # warning, and would fire on all of a gene's transcripts at once.
+                expected_aa = (items[i].get("ref_aa") or "")[:1]
+                anchored_ok = bool(expected_aa and expected_aa not in ("X", "*")
+                                   and anchor and position
+                                   and position <= len(anchor)
+                                   and anchor[position - 1] == expected_aa)
+                if anchored_ok:
+                    for t in transcripts:
+                        at = placed.get(t["id"])
+                        seq = seq_by_id.get(record_key(strip_mark(t["id"]), t["assembly"],
+                                                       t["type"]), "")
+                        if (at and seq and len(seq) == len(anchor)
+                                and at <= len(seq) and seq[at - 1] != expected_aa):
+                            allele_differences.append(
+                                (t["id"], label,
+                                 record.get("protein_change") or record.get("residue")
+                                 or f"{expected_aa}{position}",
+                                 expected_aa, seq[at - 1], at))
 
         # ---- pairwise protein differences ----
         # Pairs are keyed by the FULL versioned id on both sides. Keying by accession
@@ -1087,6 +1133,27 @@ def main():
                          f"carries version(s) {', '.join(str(v) for v in available)} of "
                          f"that accession. Version {used} was used instead, which may "
                          f"encode a different protein."),
+            })
+        # Annotations whose codon exists on a transcript but carries a different
+        # residue. The pair are different reference ALLELES of one protein, not
+        # different isoforms, so the position is kept rather than reported as lost.
+        by_transcript = defaultdict(list)
+        for tid, kind, name, expected_aa, found_aa, at in allele_differences:
+            by_transcript[tid].append((kind, name, expected_aa, found_aa, at))
+        for tid, rows in sorted(by_transcript.items()):
+            shown = ", ".join(f"{name} ({exp}{at}\u2192{got}{at})"
+                              for _, name, exp, got, at in rows[:4])
+            more = f" and {len(rows) - 4} more" if len(rows) > 4 else ""
+            kinds = "/".join(sorted({"OncoKB variant" if l == "oncokb"
+                                     else "cancer hotspot" for l, *_ in rows}))
+            warnings.append({
+                "transcript": tid,
+                "level": "low",
+                "code": "reference_allele_difference",
+                "text": (f"{len(rows)} {kinds} position(s) exist on {tid} but carry a "
+                         f"different residue there: {shown}{more}. The codon is present "
+                         f"and keeps its number \u2014 this is a different reference "
+                         f"allele of the same protein, not a different isoform."),
             })
 
         index_genes.append({

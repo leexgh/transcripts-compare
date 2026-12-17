@@ -138,6 +138,54 @@ twice rather than a real conflict.
 
 ---
 
+## A0f. Equal-length proteins are mapped residue-for-residue
+
+Positions are carried between transcripts through `difflib.SequenceMatcher` matching
+blocks, and a position sitting **on** a substitution has no block -- so it was reported as
+having no counterpart at all.
+
+HLA-A is the case. `NM_001242758.1` and `ENST00000376809` are not different isoforms;
+they are different **alleles** of one 365 aa protein, 15 substitutions apart, all in the
+peptide-binding groove. Cancer hotspot `L180` lands on one of them, so it was called lost
+on the clinical transcript. The dense cluster also threw the local alignment off, mapping
+A 174 to B 176 and A 181 to B 180 where the correct mapping is plainly the identity.
+
+`mapped_position` now prefers identity when the two sequences are the same length **and**
+identity explains at least as many residues as the block alignment does. The tie-break
+matters: a pair whose equal length comes from compensating indels still goes through
+SequenceMatcher.
+
+Lost placements fell from 46 to **43**. The three recovered are all reference-allele
+differences at exactly the annotated residue, and two are ones the curators had already
+noticed:
+
+| gene | annotation | anchor vs transcript | difference |
+|---|---|---|---|
+| HLA-A | hotspot `L180` | `ENST00000376809.10` -> `NM_001242758.1` | 15 subs, incl. **180 L->R** |
+| BRCA2 | OncoKB `V2466A` | `ENST00000380152.3` -> `NM_000059.3` | 1 sub: **2466 V->A** (*"except V2466"*) |
+| PMS2 | OncoKB `K541E` | `ENST00000265849.12` -> `NM_000535.5` | 1 sub: **541 K->E** (*"position 541"*) |
+
+The codon is kept and keeps its number, and a `reference_allele_difference` note says the
+residue differs -- it is the interesting part, not an error. The note is deliberately
+narrow: it fires only where the anchor really does carry the named residue at that codon
+and the candidate is the same length. A general residue comparison fired **73** times
+across 20 genes, re-reporting every case where OncoKB's own numbering disagrees with its
+declared transcript (which has its own warning) and lighting up all of a gene's
+transcripts at once.
+
+The other 43 losses are genuine: WHR1's removed exon 1, RAD51D's 328 -> 216 aa truncation
+(22), NTRK3 839 -> 612, PTPN1 435 -> 362, KRAS's 4A/4B split, RBM10, and AKR7L, whose two
+transcripts carry no protein sequence at all -- that last one is "not evaluable" being
+reported as "lost", a separate defect still open.
+
+**Caught during the change:** the collector shadowed `wanted`, the gene-filter set the
+main loop tests with `if gene not in wanted: continue`. Rebinding it to a single-character
+residue made every gene after the first fail that test, and the build wrote **1 gene of
+907** while exiting 0. Third time a shadowed name has caused a silent miscompile in this
+file.
+
+---
+
 ## A0d. Shift is measured against the GRCh37 curated location
 
 Changed on request, replacing the earlier A -> B movement metric. The question the gene
